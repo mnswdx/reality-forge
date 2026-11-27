@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.3.2) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Reality Forge (v1.4.0) — Автоматический установщик VLESS-REALITY + 3x-ui
 # Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
@@ -22,6 +22,7 @@ NON_INTERACTIVE=0
 CLI_DONOR=""
 CLI_INBOUND=""
 CLI_CLIENT=""
+CLI_ADD_CLIENT=""
 CLIENT_FP="chrome"
 BLOCK_RU=1
 CLI_RU_POLICY=""
@@ -34,6 +35,7 @@ usage() {
   --donor <домен>       Задать маскировочный SNI-донор вручную
   --inbound <название>  Название входящего подключения (Remark) в 3x-ui
   --client <имя>        Имя первого клиента в 3x-ui
+  --add-client <имя>    Добавить ещё одного клиента к существующему узлу 443 без переустановки
   --fp <отпечаток>      uTLS-отпечаток клиента (chrome, firefox, safari, ios, randomized). По умолчанию: chrome
   --block-ru            Закрыть доступ к Рунету через VPN на сервере (по умолчанию, защищает VPS)
   --allow-ru            Разрешить доступ к Рунету через VPN (выше риск бана VPS, для своей маршрутизации)
@@ -57,6 +59,11 @@ while [ $# -gt 0 ]; do
         --client)
             [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --client нужно указать имя.${C_RESET}"; exit 1; }
             CLI_CLIENT="$2"
+            shift 2
+            ;;
+        --add-client)
+            [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --add-client нужно указать имя клиента.${C_RESET}"; exit 1; }
+            CLI_ADD_CLIENT="$2"
             shift 2
             ;;
         --fp)
@@ -173,6 +180,167 @@ is_port_busy() {
     ss -ltn 2>/dev/null | awk -v p=":${port}$" '$4 ~ p {found=1} END {exit !found}'
 }
 
+# Определение внешнего IPv4 сервера (с fallback на ручной ввод при TTY)
+detect_server_ip() {
+    SERVER_IP=""
+    local ip_ep cand
+    for ip_ep in "https://api4.ipify.org" "https://ipv4.icanhazip.com" "https://v4.api.ipinfo.io/ip" "https://ifconfig.me"; do
+        cand=$(curl -s4 --max-time 4 "$ip_ep" 2>/dev/null | tr -d '[:space:]' || true)
+        if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            SERVER_IP="$cand"
+            break
+        fi
+    done
+
+    if [ -z "$SERVER_IP" ]; then
+        if [ "$NON_INTERACTIVE" -eq 1 ]; then
+            echo -e "${C_RED}[!] Не удалось автоматически определить внешний IPv4 сервера.${C_RESET}"
+            exit 1
+        fi
+        echo -e "${C_YELLOW}[!] Не удалось автоматически определить IP. Введите публичный IPv4 сервера вручную:${C_RESET}"
+        prompt_tty SERVER_IP "IPv4 сервера: " ""
+        SERVER_IP=$(echo "$SERVER_IP" | tr -d '[:space:]')
+        if [[ ! "$SERVER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo -e "${C_RED}[!] Некорректный IPv4 адрес: ${SERVER_IP}${C_RESET}"
+            exit 1
+        fi
+    fi
+}
+
+# Быстрое добавление нового клиента к уже настроенному узлу 443 без переустановки
+run_add_client() {
+    local raw_name="$1"
+    local new_client
+    new_client=$(sanitize_name "$raw_name")
+    if [ -z "$new_client" ]; then
+        echo -e "${C_RED}[!] Ошибка: имя клиента должно содержать латиницу, цифры или символы ._@-.${C_RESET}"
+        exit 1
+    fi
+    if [ ! -f /etc/x-ui/x-ui.db ]; then
+        echo -e "${C_RED}[!] База /etc/x-ui/x-ui.db не найдена. Сначала выполните базовую установку (без --add-client).${C_RESET}"
+        exit 1
+    fi
+    command -v python3 > /dev/null 2>&1 || { echo -e "${C_RED}[!] Не найден python3.${C_RESET}"; exit 1; }
+
+    detect_server_ip
+
+    local res_line
+    res_line=$(RF_ADD_CLIENT="$new_client" RF_CLIENT_FP="$CLIENT_FP" python3 - << 'PYEOF'
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import uuid
+
+db_path = "/etc/x-ui/x-ui.db"
+client_name = os.environ["RF_ADD_CLIENT"]
+fallback_fp = os.environ.get("RF_CLIENT_FP", "chrome")
+
+subprocess.run(["systemctl", "stop", "x-ui"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+conn = None
+try:
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, remark, port, settings, stream_settings FROM inbounds "
+        "WHERE protocol = 'vless' ORDER BY CASE WHEN port = 443 THEN 0 ELSE 1 END, enable DESC, id ASC LIMIT 1"
+    )
+    row = cur.fetchone()
+    if not row:
+        print("ERR|Активный VLESS inbound не найден в x-ui.db")
+        sys.exit(1)
+
+    inbound_id, remark, port, settings_raw, stream_raw = row
+    settings = json.loads(settings_raw)
+    stream = json.loads(stream_raw)
+    clients = settings.setdefault("clients", [])
+    if any(isinstance(c, dict) and c.get("email") == client_name for c in clients):
+        print(f"ERR|Клиент с именем '{client_name}' уже существует")
+        sys.exit(1)
+
+    new_uuid = str(uuid.uuid4())
+    clients.append({
+        "id": new_uuid,
+        "flow": "xtls-rprx-vision",
+        "email": client_name,
+        "limitIp": 0,
+        "totalGB": 0,
+        "expiryTime": 0,
+        "enable": True,
+        "tgId": "",
+        "subId": secrets.token_hex(8),
+        "reset": 0,
+    })
+
+    cur.execute("UPDATE inbounds SET settings = ? WHERE id = ?", (json.dumps(settings), inbound_id))
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='client_traffics'")
+    if cur.fetchone():
+        cur.execute(
+            "INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset) "
+            "VALUES (?, 1, ?, 0, 0, 0, 0, 0)",
+            (inbound_id, client_name),
+        )
+    conn.commit()
+
+    r_set = stream.get("realitySettings") or {}
+    r_sub = r_set.get("settings") or {}
+    pbk = r_sub.get("publicKey") or ""
+    if not pbk and r_set.get("privateKey"):
+        xray_bin = "/usr/local/x-ui/bin/xray-linux-amd64"
+        if os.path.exists(xray_bin):
+            out = subprocess.check_output([xray_bin, "x25519", "-i", r_set["privateKey"]], text=True)
+            m = re.search(r'(?:Public(?:\s*key)?|Password)[^:]*:\s*(\S+)', out, re.I)
+            if m:
+                pbk = m.group(1)
+    sni = (r_set.get("serverNames") or [""])[0] or (r_set.get("dest", "").split(":")[0])
+    sid = (r_set.get("shortIds") or [""])[0]
+    fp = r_sub.get("fingerprint") or fallback_fp or "chrome"
+    remark_clean = remark or "Reality-Forge"
+    print(f"OK|{new_uuid}|{pbk}|{sid}|{sni}|{fp}|{port}|{remark_clean}|{len(clients)}")
+finally:
+    if conn is not None:
+        conn.close()
+    subprocess.run(["systemctl", "start", "x-ui"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PYEOF
+    ) || true
+
+    if [[ ! "$res_line" == OK\|* ]]; then
+        local err_msg="${res_line#ERR|}"
+        echo -e "${C_RED}[!] Не удалось добавить клиента: ${err_msg:-неизвестная ошибка}${C_RESET}"
+        exit 1
+    fi
+
+    local c_uuid c_pbk c_sid c_sni c_fp c_port c_remark c_total
+    IFS='|' read -r _ c_uuid c_pbk c_sid c_sni c_fp c_port c_remark c_total <<< "$res_line"
+    local new_link="vless://${c_uuid}@${SERVER_IP}:${c_port}?type=tcp&security=reality&pbk=${c_pbk}&fp=${c_fp}&sni=${c_sni}&sid=${c_sid}&spx=%2F&flow=xtls-rprx-vision#${c_remark}-${new_client}"
+
+    echo -e "\n${C_GREEN}[✓] Клиент '${new_client}' добавлен в '${c_remark}' (всего клиентов: ${c_total}).${C_RESET}\n"
+    echo -e "${C_YELLOW}🔑 ССЫЛКА ПОДКЛЮЧЕНИЯ:${C_RESET}"
+    echo -e "${C_CYAN}${new_link}${C_RESET}\n"
+    if command -v qrencode > /dev/null 2>&1; then
+        echo -e "${C_BOLD}QR-код для импорта:${C_RESET}"
+        qrencode -t UTF8 "${new_link}" || true
+        echo ""
+    fi
+    if [ -f /root/reality-forge-credentials.txt ]; then
+        {
+            echo ""
+            echo "--- Добавлен клиент ${new_client} ($(date -u)) ---"
+            echo "UUID: ${c_uuid}"
+            echo "Ссылка: ${new_link}"
+        } >> /root/reality-forge-credentials.txt
+        echo -e "Данные клиента дописаны в ${C_GREEN}/root/reality-forge-credentials.txt${C_RESET}"
+    fi
+    exit 0
+}
+
+if [ -n "$CLI_ADD_CLIENT" ]; then
+    run_add_client "$CLI_ADD_CLIENT"
+fi
+
 clear 2>/dev/null || true
 
 echo -e "${C_CYAN}"
@@ -185,7 +353,7 @@ cat << "EOF"
                           |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.3.2 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.4.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
 echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
@@ -209,28 +377,7 @@ echo -e "  » Базовые пакеты (curl, jq, openssl, ufw, fail2ban, qre
 
 # 2. Определение внешнего IPv4 и геолокации сервера
 echo -e "\n${C_CYAN}[2/8]${C_RESET} Определение внешнего IP-адреса и геолокации VPS..."
-SERVER_IP=""
-for ip_ep in "https://api4.ipify.org" "https://ipv4.icanhazip.com" "https://v4.api.ipinfo.io/ip" "https://ifconfig.me"; do
-    cand=$(curl -s4 --max-time 4 "$ip_ep" 2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        SERVER_IP="$cand"
-        break
-    fi
-done
-
-if [ -z "$SERVER_IP" ]; then
-    if [ "$NON_INTERACTIVE" -eq 1 ]; then
-        echo -e "${C_RED}[!] Не удалось автоматически определить внешний IPv4 сервера.${C_RESET}"
-        exit 1
-    fi
-    echo -e "${C_YELLOW}[!] Не удалось автоматически определить IP. Введите публичный IPv4 сервера вручную:${C_RESET}"
-    prompt_tty SERVER_IP "IPv4 сервера: " ""
-    SERVER_IP=$(echo "$SERVER_IP" | tr -d '[:space:]')
-    if [[ ! "$SERVER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        echo -e "${C_RED}[!] Некорректный IPv4 адрес: ${SERVER_IP}${C_RESET}"
-        exit 1
-    fi
-fi
+detect_server_ip
 echo -e "  » Внешний IPv4: ${C_GREEN}${SERVER_IP}${C_RESET}"
 
 # Сначала пробуем ipinfo.io (точнее атрибутирует перепроданные подсети RIPE), затем ip-api.com как резерв

@@ -1,7 +1,7 @@
 # ⚡ Reality Forge
 
-> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.3.2).**  
-> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), выбором политики доступа к Рунету (`block russia`), кастомизацией имён, Swap + TCP BBR и изоляцией админки за SSH-туннелем.
+> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.4.0).**  
+> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), выбором политики Рунета (`block russia`), быстрым добавлением клиентов (`--add-client`), Swap + TCP BBR и изоляцией админки за SSH-туннелем.
 
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
 [![Protocol](https://img.shields.io/badge/Protocol-VLESS--REALITY-success.svg)](https://github.com/XTLS/Xray-core)
@@ -31,6 +31,7 @@ bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/ins
 - `--donor <домен>` — задать маскировочный SNI вручную;
 - `--inbound <название>` (или `--name`) — задать название входящего подключения (Remark) в `3x-ui`;
 - `--client <имя>` — задать имя первого клиента в `3x-ui`;
+- `--add-client <имя>` — быстро добавить ещё одного клиента к существующему узлу на порту `443` без переустановки (выдаёт новую ссылку и QR-код);
 - `--fp <отпечаток>` — выбрать клиентский uTLS fingerprint (`chrome`, `firefox`, `safari`, `ios`, `randomized`);
 - `--block-ru` — закрыть трафик к Рунету (`geoip:ru`, `*.ru`, `*.su`, `*.рф`) прямо на сервере (`block russia`, режим по умолчанию — защищает VPS);
 - `--allow-ru` — пропустить Рунет через сервер для клиентской раздельной маршрутизации (**внимание: риск блокировки/бана сервера выше!**);
@@ -142,11 +143,14 @@ happ://routing/add/eyJOYW1lIjoiUlUgRGlyZWN0IChSZWFsaXR5IEZvcmdlKSIsIkRpcmVjdElwI
 Reality Forge идеально дополняется другими компонентами этой экосистемы:
 
 1. **[Reality Radar & Sentinel CLI](https://github.com/mnswdx/reality-radar-cli):**  
-   Инструмент на ПК для сканирования и скоринга альтернативных доноров REALITY, контроля здоровья VPS, проверки пинга/джиттера и управления SSH-туннелем к панели.
+   Инструмент на ПК для сканирования и скоринга альтернативных доноров REALITY, смены SNI в 1 клик, контроля здоровья VPS, проверки пинга/джиттера и управления SSH-туннелем к панели.
 2. **[Project Phoenix](https://github.com/mnswdx/phoenix-vps):**  
    Система автономного шифрованного бэкапа и аварийного восстановления конфигурации вашего сервера (Disaster Recovery).
-3. **[SplitStream](https://github.com/mnswdx/splitstream):**  
-   Компилятор и кастомизатор списков маршрутизации для любых клиентов.
+
+*(Быстрое добавление второго ключа другу или на другое устройство после установки:)*
+```bash
+bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh) --add-client phone2
+```
 
 ---
 
