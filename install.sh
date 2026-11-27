@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.0.0) — Автоматический установщик VLESS-REALITY + 3x-ui
-# Создан для безопасного, быстрого и эталонного развертывания VPN-узлов для людей.
+# Reality Forge (v1.1.0) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
 
-set -e
+set -euo pipefail
 
 # Цвета для вывода в терминале
 C_RESET="\033[0m"
@@ -13,139 +13,321 @@ C_BOLD="\033[1m"
 C_RED="\033[1;31m"
 C_GREEN="\033[1;32m"
 C_YELLOW="\033[1;33m"
-C_BLUE="\033[1;34m"
 C_CYAN="\033[1;36m"
 C_WHITE="\033[1;37m"
 C_DIM="\033[2m"
 
-# Проверка прав суперпользователя (root)
-if [ "$EUID" -ne 0 ]; then
+# Параметры запуска по умолчанию
+NON_INTERACTIVE=0
+CLI_DONOR=""
+CLIENT_FP="chrome"
+
+usage() {
+    cat << 'EOF'
+Использование: install.sh [ПАРАМЕТРЫ]
+
+Параметры:
+  --donor <домен>       Задать маскировочный SNI-донор вручную
+  --fp <отпечаток>      uTLS-отпечаток клиента (chrome, firefox, safari, ios, randomized). По умолчанию: chrome
+  -y, --non-interactive Автоматический режим без интерактивных вопросов
+  -h, --help            Показать эту справку
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --donor)
+            [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --donor нужно указать домен.${C_RESET}"; exit 1; }
+            CLI_DONOR="$2"
+            shift 2
+            ;;
+        --fp)
+            [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --fp нужно указать значение.${C_RESET}"; exit 1; }
+            CLIENT_FP="$2"
+            shift 2
+            ;;
+        -y|--non-interactive)
+            NON_INTERACTIVE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo -e "${C_RED}[!] Неизвестный параметр: $1${C_RESET}"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Если нет доступного TTY (например, cloud-init), включаем неинтерактивный режим
+if [ ! -r /dev/tty ]; then
+    NON_INTERACTIVE=1
+fi
+
+# Проверка прав суперпользователя (root) и поддерживаемой ОС
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo -e "${C_RED}[!] Ошибка: Этот скрипт должен быть запущен с правами root (sudo).${C_RESET}"
     exit 1
 fi
 
-clear
+if ! command -v apt-get > /dev/null 2>&1; then
+    echo -e "${C_RED}[!] Ошибка: Скрипт поддерживает только Ubuntu / Debian (не найден apt-get).${C_RESET}"
+    exit 1
+fi
+
+# Вспомогательная функция безопасного чтения ввода с терминала даже при запуске через curl ... | bash
+prompt_tty() {
+    local __var="$1"
+    local __prompt="$2"
+    local __default="${3:-}"
+    local __val=""
+
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        printf -v "$__var" '%s' "$__default"
+        return 0
+    fi
+
+    if read -rp "$__prompt" __val < /dev/tty; then
+        printf -v "$__var" '%s' "${__val:-$__default}"
+    else
+        printf -v "$__var" '%s' "$__default"
+    fi
+}
+
+# Очистка домена от схемы, пути, порта и лишних пробелов
+sanitize_domain() {
+    echo "$1" \
+        | tr -d '[:space:]' \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##'
+}
+
+# Проверка донора на поддержку TLS 1.3, ALPN h2, X25519, валидного сертификата и отсутствие редиректов
+check_sni_donor() {
+    local domain="$1"
+    local ssl_out alpn kex cert_ok http_code
+
+    [ -n "$domain" ] || return 1
+
+    ssl_out=$(timeout 4 openssl s_client -connect "${domain}:443" -servername "$domain" -alpn h2 -tls1_3 </dev/null 2>/dev/null | tr -d '\0' || true)
+    if ! echo "$ssl_out" | grep -q 'TLSv1\.3'; then
+        return 1
+    fi
+
+    alpn=$(echo "$ssl_out" | awk -F': ' '/ALPN protocol:/{gsub(/[[:space:]]/, "", $2); print $2; exit}')
+    kex=$(echo "$ssl_out" | awk -F': ' '/Server Temp Key:/{print $2; exit}' | awk -F',' '{gsub(/^[[:space:]]+/, "", $1); print $1}')
+    cert_ok=$(echo "$ssl_out" | grep -q 'Verify return code: 0 (ok)' && echo "OK" || echo "FAIL")
+    http_code=$(curl -sI -o /dev/null -w "%{http_code}" --connect-timeout 4 --max-time 5 "https://${domain}" || echo "000")
+
+    [ "$alpn" = "h2" ] || return 1
+    [ "$kex" = "X25519" ] || return 1
+    [ "$cert_ok" = "OK" ] || return 1
+
+    case "$http_code" in
+        200|204|400|403|404) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Проверка, занят ли локальный TCP-порт
+is_port_busy() {
+    local port="$1"
+    ss -ltn 2>/dev/null | awk -v p=":${port}$" '$4 ~ p {found=1} END {exit !found}'
+}
+
+clear 2>/dev/null || true
 
 echo -e "${C_CYAN}"
 cat << "EOF"
-  ____            _ _ _            _____                     
- |  _ \ ___  __ _| (_) |_ _   _   |  ___|__  _ __ __ _  ___  
- | |_) / _ \/ _` | | | __| | | |  | |_ / _ \| '__/ _` |/ _ \ 
- |  _ <  __/ (_| | | | |_| |_| |  |  _| (_) | | | (_| |  __/ 
- |_| \_\___|\__,_|_|_|\__|\__, |  |_|  \___/|_|  \__, |\___| 
-                          |___/                  |___/       
+  ____            _ _ _            _____
+ |  _ \ ___  __ _| (_) |_ _   _   |  ___|__  _ __ __ _  ___
+ | |_) / _ \/ _` | | | __| | | |  | |_ / _ \| '__/ _` |/ _ \
+ |  _ <  __/ (_| | | | |_| |_| |  |  _| (_) | | | (_| |  __/
+ |_| \_\___|\__,_|_|_|\__|\__, |  |_|  \___/|_|  \__, |\___|
+                          |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.0.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
-echo -e "${C_DIM}Идеальная маскировка под TLS 1.3 | Защита от ТСПУ/РКН | SSH-туннель для панели${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.1.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
 # ==============================================================================
-# ⚠️ ГЛАВНОЕ ПРЕДУПРЕЖДЕНИЕ: ПОЧЕМУ НЕЛЬЗЯ MICROSOFT, SONY И GOOGLE
+# Памятка по выбору SNI для REALITY
 # ==============================================================================
 echo -e "${C_YELLOW}┌──────────────────────────────────────────────────────────────────────────────┐${C_RESET}"
-echo -e "${C_YELLOW}│  ⚠️  ЗОЛОТОЕ ПРАВИЛО REALITY: ПОЧЕМУ НЕЛЬЗЯ БРАТЬ MICROSOFT / SONY / GOOGLE?   │${C_RESET}"
+echo -e "${C_YELLOW}│  ⚠️  КАК ПРАВИЛЬНО ВЫБИРАТЬ ДОНОРА SNI ДЛЯ VLESS-REALITY                      │${C_RESET}"
 echo -e "${C_YELLOW}└──────────────────────────────────────────────────────────────────────────────┘${C_RESET}"
-echo -e "${C_WHITE}Многие руководства в сети советуют указывать популярные домены (microsoft.com,${C_RESET}"
-echo -e "${C_WHITE}sony.com, apple.com, google.com). ${C_RED}Это грубейшая ошибка, приводящая к блокировке!${C_RESET}"
-echo ""
-echo -e "  ${C_RED}1. IP-SNI Mismatch (Детекция ТСПУ):${C_RESET} Оборудование DPI знает диапазоны IP"
-echo -e "     мировых корпораций. Если пакет летит на IP вашего VPS хостинга,"
-echo -e "     а в поле SNI указан 'microsoft.com' — ТСПУ мгновенно разрывает связь (TCP RST)."
-echo -e "  ${C_RED}2. CDN-ловушки:${C_RESET} Популярные сайты закрыты через Cloudflare / Akamai."
-echo -e "     Они блокируются по маске, либо Xray не может выполнить проброс (Fallback)."
-echo -e "  ${C_GREEN}3. Правильный подход:${C_RESET} Донор должен быть в той же стране, что и VPS"
-echo -e "     (университеты, дата-центры, IXP), иметь чистый TLS 1.3 и протокол HTTP/2 (h2)."
-echo ""
+echo -e "${C_WHITE}1. Донор должен поддерживать TLS 1.3, ALPN h2, X25519 и отдавать ответ без 301.${C_RESET}"
+echo -e "${C_WHITE}2. Желательно совпадение региона/ASN с вашим VPS (минимум аномалий при пробинге).${C_RESET}"
+echo -e "${C_WHITE}3. Важно: домен также должен открываться из клиентской сети в РФ без блокировок.${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
-# 1. Определение внешнего IP-адреса сервера
-echo -e "${C_CYAN}[1/8]${C_RESET} Определение внешнего IP-адреса сервера..."
-SERVER_IP=$(curl -s4 --max-time 5 ifconfig.me || curl -s4 --max-time 5 api.ipify.org || curl -s4 --max-time 5 icanhazip.com || true)
+# 1. Установка базовых пакетов заранее (чтобы jq, openssl, curl и ufw были готовы)
+echo -e "${C_CYAN}[1/8]${C_RESET} Обновление пакетов и установка системных зависимостей..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y > /dev/null
+apt-get install -y -q curl wget jq tar python3 openssl ufw fail2ban qrencode ca-certificates cron socat > /dev/null
+echo -e "  » Базовые пакеты (curl, jq, openssl, ufw, fail2ban, qrencode) установлены."
+
+# 2. Определение внешнего IPv4 и геолокации сервера
+echo -e "\n${C_CYAN}[2/8]${C_RESET} Определение внешнего IP-адреса и геолокации VPS..."
+SERVER_IP=""
+for ip_ep in "https://api4.ipify.org" "https://ipv4.icanhazip.com" "https://v4.api.ipinfo.io/ip" "https://ifconfig.me"; do
+    cand=$(curl -s4 --max-time 4 "$ip_ep" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ "$cand" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        SERVER_IP="$cand"
+        break
+    fi
+done
+
 if [ -z "$SERVER_IP" ]; then
-    echo -e "${C_RED}[!] Не удалось автоматически определить IP. Пожалуйста, введите публичный IP сервера вручную:${C_RESET}"
-    read -rp "IP сервера: " SERVER_IP
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        echo -e "${C_RED}[!] Не удалось автоматически определить внешний IPv4 сервера.${C_RESET}"
+        exit 1
+    fi
+    echo -e "${C_YELLOW}[!] Не удалось автоматически определить IP. Введите публичный IPv4 сервера вручную:${C_RESET}"
+    prompt_tty SERVER_IP "IPv4 сервера: " ""
+    SERVER_IP=$(echo "$SERVER_IP" | tr -d '[:space:]')
+    if [[ ! "$SERVER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo -e "${C_RED}[!] Некорректный IPv4 адрес: ${SERVER_IP}${C_RESET}"
+        exit 1
+    fi
 fi
-echo -e "  » Обнаружен внешний IP: ${C_GREEN}${SERVER_IP}${C_RESET}"
+echo -e "  » Внешний IPv4: ${C_GREEN}${SERVER_IP}${C_RESET}"
 
-# 2. Определение геолокации сервера и выбор регионального донора
-echo -e "${C_CYAN}[2/8]${C_RESET} Анализ геолокации сервера и подбор оптимального донора..."
-GEO_INFO=$(curl -s --max-time 5 "http://ip-api.com/json/${SERVER_IP}?fields=countryCode,country,city,as" || true)
-
-COUNTRY_CODE=$(echo "$GEO_INFO" | grep -o '"countryCode":"[^"]*' | cut -d'"' -f4 || echo "NL")
-COUNTRY_NAME=$(echo "$GEO_INFO" | grep -o '"country":"[^"]*' | cut -d'"' -f4 || echo "Netherlands")
-CITY_NAME=$(echo "$GEO_INFO" | grep -o '"city":"[^"]*' | cut -d'"' -f4 || echo "Unknown")
-AS_INFO=$(echo "$GEO_INFO" | grep -o '"as":"[^"]*' | cut -d'"' -f4 || echo "Hosting AS")
+GEO_JSON=$(curl -s --max-time 5 "http://ip-api.com/json/${SERVER_IP}?fields=status,countryCode,country,city,as" 2>/dev/null || true)
+if echo "$GEO_JSON" | jq -e '.status == "success"' >/dev/null 2>&1; then
+    COUNTRY_CODE=$(echo "$GEO_JSON" | jq -r '.countryCode // "NL"')
+    COUNTRY_NAME=$(echo "$GEO_JSON" | jq -r '.country // "Netherlands"')
+    CITY_NAME=$(echo "$GEO_JSON" | jq -r '.city // "Unknown"')
+    AS_INFO=$(echo "$GEO_JSON" | jq -r '.as // "Hosting AS"')
+else
+    IPINFO_JSON=$(curl -s --max-time 5 "https://ipinfo.io/${SERVER_IP}/json" 2>/dev/null || true)
+    COUNTRY_CODE=$(echo "$IPINFO_JSON" | jq -r '.country // "NL"' 2>/dev/null || echo "NL")
+    COUNTRY_NAME="${COUNTRY_CODE:-NL}"
+    CITY_NAME=$(echo "$IPINFO_JSON" | jq -r '.city // "Unknown"' 2>/dev/null || echo "Unknown")
+    AS_INFO=$(echo "$IPINFO_JSON" | jq -r '.org // "Hosting AS"' 2>/dev/null || echo "Hosting AS")
+fi
+COUNTRY_CODE="${COUNTRY_CODE^^}"
+[ -n "$COUNTRY_CODE" ] || COUNTRY_CODE="NL"
 
 echo -e "  » Локация VPS: ${C_GREEN}${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})${C_RESET} [${C_DIM}${AS_INFO}${C_RESET}]"
 
-# Выбор эталонного донора по стране
-case "${COUNTRY_CODE^^}" in
+# 3. Живой подбор и проверка донора SNI
+echo -e "\n${C_CYAN}[3/8]${C_RESET} Подбор и проверка SNI-донора на TLS 1.3 + ALPN h2 + X25519..."
+
+case "$COUNTRY_CODE" in
     "NL")
-        AUTO_DONOR="speedtest.serverius.net"
-        DONOR_DESC="Serverius Data Hub (Нидерланды, чистый TLS 1.3 + h2, без CDN)"
+        CANDIDATES=("tweakers.net" "www.uva.nl" "speedtest.serverius.net" "gateway.icloud.com")
         ;;
     "FI")
-        AUTO_DONOR="csc.fi"
-        DONOR_DESC="Государственный IT-центр науки Финляндии CSC (Финляндия, TLS 1.3 + h2)"
+        CANDIDATES=("www.csc.fi" "www.aalto.fi" "www.helsinki.fi" "gateway.icloud.com")
         ;;
     "LT")
-        AUTO_DONOR="vu.lt"
-        DONOR_DESC="Вильнюсский университет (Литва, TLS 1.3 + h2)"
+        CANDIDATES=("www.vu.lt" "www.ktu.edu" "gateway.icloud.com")
         ;;
     "DE")
-        AUTO_DONOR="mirror.de.leaseweb.net"
-        DONOR_DESC="Leaseweb Mirror Frankfurt (Германия, TLS 1.3 + h2)"
+        CANDIDATES=("mirror.de.leaseweb.net" "www.tum.de" "www.lmu.de" "gateway.icloud.com")
         ;;
     "FR")
-        AUTO_DONOR="ovh.com"
-        DONOR_DESC="OVHcloud Infrastructure (Франция, TLS 1.3 + h2)"
+        CANDIDATES=("www.ovhcloud.com" "www.sorbonne-universite.fr" "gateway.icloud.com")
         ;;
     "SE")
-        AUTO_DONOR="sunet.se"
-        DONOR_DESC="Шведская академическая сеть SUNET (Швеция, TLS 1.3 + h2)"
+        CANDIDATES=("www.sunet.se" "www.kth.se" "gateway.icloud.com")
         ;;
     "US")
-        AUTO_DONOR="gatech.edu"
-        DONOR_DESC="Georgia Institute of Technology (США, TLS 1.3 + h2)"
+        CANDIDATES=("www.gatech.edu" "www.mit.edu" "gateway.icloud.com")
         ;;
     *)
-        AUTO_DONOR="speedtest.serverius.net"
-        DONOR_DESC="Serverius High-Speed Hub (Европейский эталон, TLS 1.3 + h2)"
+        CANDIDATES=("gateway.icloud.com" "swdist.apple.com" "tweakers.net" "speedtest.serverius.net")
         ;;
 esac
 
-echo -e "  » Рекомендованный донор для региона: ${C_GREEN}${AUTO_DONOR}${C_RESET}"
-echo -e "    ${C_DIM}(${DONOR_DESC})${C_RESET}"
+AUTO_DONOR=""
+for cand in "${CANDIDATES[@]}"; do
+    echo -ne "  » Проверка кандидата ${C_DIM}${cand}${C_RESET}... "
+    if check_sni_donor "$cand"; then
+        echo -e "${C_GREEN}OK (TLS 1.3 + h2 + X25519)${C_RESET}"
+        AUTO_DONOR="$cand"
+        break
+    else
+        echo -e "${C_YELLOW}пропуск${C_RESET}"
+    fi
+done
 
-# Запрос подтверждения донора или выбор своего
-echo ""
-echo -e "Выберите донора для маскировки REALITY:"
-echo -e "  ${C_BOLD}[1]${C_RESET} Использовать рекомендованный: ${C_GREEN}${AUTO_DONOR}${C_RESET} (Оптимально, проверено)"
-echo -e "  ${C_BOLD}[2]${C_RESET} Ввести свой проверенный домен вручную"
-read -rp "Ваш выбор [1]: " DONOR_CHOICE
-DONOR_CHOICE=${DONOR_CHOICE:-1}
-
-if [ "$DONOR_CHOICE" == "2" ]; then
-    echo -e "${C_YELLOW}Помните: домен должен поддерживать TLS 1.3 и ALPN h2, и НЕ должен быть за Cloudflare!${C_RESET}"
-    read -rp "Введите домен: " SELECTED_DONOR
-    SELECTED_DONOR=$(echo "$SELECTED_DONOR" | tr -d ' ' | tr '[:upper:]' '[:lower:]')
-else
-    SELECTED_DONOR="$AUTO_DONOR"
+if [ -z "$AUTO_DONOR" ]; then
+    AUTO_DONOR="gateway.icloud.com"
+    echo -e "  ${C_YELLOW}» Региональные кандидаты не прошли автотест, выбран запасной вариант: ${AUTO_DONOR}${C_RESET}"
 fi
 
-echo -e "  » Выбранный донор для маскировки: ${C_GREEN}${SELECTED_DONOR}${C_RESET}"
+SELECTED_DONOR=""
+if [ -n "$CLI_DONOR" ]; then
+    SELECTED_DONOR=$(sanitize_domain "$CLI_DONOR")
+    if ! check_sni_donor "$SELECTED_DONOR"; then
+        echo -e "  ${C_YELLOW}[!] Предупреждение: указанный через --donor домен '${SELECTED_DONOR}' не прошёл строгий тест (TLS 1.3 + h2 + X25519 без редиректов).${C_RESET}"
+    fi
+elif [ "$NON_INTERACTIVE" -eq 1 ]; then
+    SELECTED_DONOR="$AUTO_DONOR"
+else
+    echo ""
+    echo -e "Выберите донора для маскировки REALITY:"
+    echo -e "  ${C_BOLD}[1]${C_RESET} Использовать проверенный системой: ${C_GREEN}${AUTO_DONOR}${C_RESET}"
+    echo -e "  ${C_BOLD}[2]${C_RESET} Ввести свой домен вручную"
+    prompt_tty DONOR_CHOICE "Ваш выбор [1]: " "1"
 
-# 3. Обновление ОС и установка критически важных утилит
-echo -e "\n${C_CYAN}[3/8]${C_RESET} Обновление пакетов и установка зависимостей..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y > /dev/null
-apt-get install -y curl wget jq tar python3 openssl ufw fail2ban qrencode > /dev/null
-echo -e "  » Системные пакеты успешно установлены."
+    if [ "$DONOR_CHOICE" = "2" ]; then
+        while true; do
+            prompt_tty RAW_DONOR "Введите домен (например, tweakers.net): " ""
+            SELECTED_DONOR=$(sanitize_domain "$RAW_DONOR")
+            if [ -z "$SELECTED_DONOR" ]; then
+                echo -e "${C_RED}[!] Домен не может быть пустым.${C_RESET}"
+                continue
+            fi
+            echo -ne "  » Проверка ${SELECTED_DONOR}... "
+            if check_sni_donor "$SELECTED_DONOR"; then
+                echo -e "${C_GREEN}OK${C_RESET}"
+                break
+            else
+                echo -e "${C_RED}не прошёл проверку TLS 1.3 / h2 / X25519 / без редиректов.${C_RESET}"
+                prompt_tty FORCE_CUSTOM "Всё равно использовать ${SELECTED_DONOR}? [y/N]: " "n"
+                if [[ "${FORCE_CUSTOM,,}" == "y" ]]; then
+                    break
+                fi
+            fi
+        done
+    else
+        SELECTED_DONOR="$AUTO_DONOR"
+    fi
+fi
 
-# 4. Твикинг ядра Linux (Включение TCP BBR и оптимизация сокетов)
-echo -e "\n${C_CYAN}[4/8]${C_RESET} Твикинг ядра: включение алгоритма TCP BBR для высокой скорости..."
-cat > /etc/sysctl.d/99-reality-forge.conf << EOF
+echo -e "  » Выбранный донор SNI: ${C_GREEN}${SELECTED_DONOR}${C_RESET}"
+
+# 4. Создание Swap 1G (для защиты 512MB-1GB VPS от OOM) и включение TCP BBR
+echo -e "\n${C_CYAN}[4/8]${C_RESET} Настройка Swap и включение алгоритма TCP BBR..."
+
+if [ -z "$(swapon --show --noheadings 2>/dev/null || true)" ] && [ ! -f /swapfile ]; then
+    AVAIL_GB=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+    if [ "${AVAIL_GB:-0}" -ge 3 ]; then
+        if fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none; then
+            chmod 600 /swapfile
+            mkswap /swapfile > /dev/null
+            swapon /swapfile
+            if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
+                echo '/swapfile none swap sw 0 0' >> /etc/fstab
+            fi
+            echo -e "  » Создан и активирован страховочный Swap: ${C_GREEN}1.0 GiB${C_RESET}"
+        fi
+    else
+        echo -e "  ${C_YELLOW}» Недостаточно свободного места для создания Swap (${AVAIL_GB}G), пропускаем.${C_RESET}"
+    fi
+else
+    echo -e "  » Swap уже активен в системе."
+fi
+
+cat > /etc/sysctl.d/99-reality-forge.conf << 'EOF'
 # Reality Forge: TCP BBR Congestion Control & Network Tweaks
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -156,90 +338,139 @@ net.ipv4.tcp_slow_start_after_idle = 0
 EOF
 sysctl --system > /dev/null 2>&1 || true
 
-ACTIVE_CC=$(sysctl net.ipv4.tcp_congestion_control 2>/dev/null | awk '{print $3}' || echo "bbr")
-echo -e "  » Контроль перегрузки TCP: ${C_GREEN}${ACTIVE_CC}${C_RESET} (BBR активен)"
+ACTIVE_CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+echo -e "  » Алгоритм перегрузки TCP: ${C_GREEN}${ACTIVE_CC}${C_RESET}"
 
-# 5. Установка и настройка 3x-ui
-echo -e "\n${C_CYAN}[5/8]${C_RESET} Установка новейшей версии 3x-ui..."
-# Официальный установщик 3x-ui (MHSanaei)
-bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh) << EOF
-y
-EOF
-
-# Остановка x-ui для безопасной конфигурации SQLite базы
-systemctl stop x-ui > /dev/null 2>&1 || true
-
-# 6. Генерация секретов и эталонная настройка x-ui.db
-echo -e "\n${C_CYAN}[6/8]${C_RESET} Генерация криптографических ключей и конфигурация VLESS-REALITY..."
+# 5. Установка и безопасная конфигурация 3x-ui (официальный non-interactive режим)
+echo -e "\n${C_CYAN}[5/8]${C_RESET} Установка актуальной панели 3x-ui (MHSanaei)..."
 
 PANEL_LOCAL_PORT=5541
-PANEL_USERNAME="forge_$(openssl rand -hex 2)"
-PANEL_PASSWORD=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 14)
-PANEL_SECRET_PATH="/forge-$(openssl rand -hex 3)/"
+while is_port_busy "$PANEL_LOCAL_PORT"; do
+    PANEL_LOCAL_PORT=$((PANEL_LOCAL_PORT + 1))
+done
+PANEL_USERNAME="forge_$(openssl rand -hex 3)"
+PANEL_PASSWORD=$(openssl rand -base64 24 | tr -dc 'a-zA-Z0-9' | head -c 16)
+PANEL_SECRET_SLUG="forge-$(openssl rand -hex 4)"
+PANEL_SECRET_PATH="/${PANEL_SECRET_SLUG}/"
 
-# Генерация UUID клиента
+export XUI_NONINTERACTIVE=1
+export XUI_DB_TYPE="sqlite"
+export XUI_PANEL_PORT="${PANEL_LOCAL_PORT}"
+export XUI_USERNAME="${PANEL_USERNAME}"
+export XUI_PASSWORD="${PANEL_PASSWORD}"
+export XUI_WEB_BASE_PATH="${PANEL_SECRET_SLUG}"
+export XUI_SSL_MODE="none"
+export XUI_SERVER_IP="${SERVER_IP}"
+export XUI_ENABLE_FAIL2BAN="true"
+
+# Передаём </dev/null, чтобы инсталлятор гарантированно работал неинтерактивно
+bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh) < /dev/null
+
+# Явно применяем настройки через штатный CLI панели (включая bcrypt-хэш пароля и привязку к 127.0.0.1)
+/usr/local/x-ui/x-ui setting \
+    -username "${PANEL_USERNAME}" \
+    -password "${PANEL_PASSWORD}" \
+    -port "${PANEL_LOCAL_PORT}" \
+    -webBasePath "${PANEL_SECRET_SLUG}" \
+    -listenIP "127.0.0.1" > /dev/null
+
+systemctl restart x-ui
+
+# 6. Генерация ключей x25519 и создание Inbound VLESS-REALITY
+echo -e "\n${C_CYAN}[6/8]${C_RESET} Генерация ключей x25519 и настройка Inbound VLESS-REALITY..."
+
 CLIENT_UUID=$(python3 -c 'import uuid; print(str(uuid.uuid4()))')
-
-# Генерация ключей x25519 через бинарник xray
-XRAY_BIN="/usr/local/x-ui/bin/xray-linux-amd64"
-if [ ! -f "$XRAY_BIN" ]; then
-    XRAY_BIN="/usr/local/x-ui/bin/xray-linux"
-fi
-
-X25519_OUTPUT=$("$XRAY_BIN" x25519 2>/dev/null || true)
-PRIVATE_KEY=$(echo "$X25519_OUTPUT" | grep -i "Private" | awk '{print $3}' | tr -d ' ' || true)
-PUBLIC_KEY=$(echo "$X25519_OUTPUT" | grep -i "Public" | awk '{print $3}' | tr -d ' ' || true)
-
-# Запасной генератор ключей x25519 через Python, если бинарник вернул неожиданный формат
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    KEYS=$(python3 - << 'PYEOF'
-import subprocess, re
-out = subprocess.check_output(['/usr/local/x-ui/bin/xray-linux-amd64', 'x25519'], text=True)
-priv = re.search(r'Private(?: key)?:\s*([^\s]+)', out, re.I)
-pub = re.search(r'Public(?: key)?:\s*([^\s]+)', out, re.I)
-if priv and pub:
-    print(f"{priv.group(1)} {pub.group(1)}")
-PYEOF
-)
-    PRIVATE_KEY=$(echo "$KEYS" | awk '{print $1}')
-    PUBLIC_KEY=$(echo "$KEYS" | awk '{print $2}')
-fi
-
-# Генерация Short ID (8 hex символов)
 SHORT_ID=$(openssl rand -hex 4)
 
-# Внедрение настроек в /etc/x-ui/x-ui.db через Python
-python3 - << PYEOF
-import sqlite3
+XRAY_BIN="/usr/local/x-ui/bin/xray-linux-amd64"
+if [ ! -x "$XRAY_BIN" ]; then
+    XRAY_BIN=$(find /usr/local/x-ui/bin -maxdepth 1 -type f -name 'xray-linux-*' | head -n 1 || true)
+fi
+
+if [ -z "${XRAY_BIN:-}" ] || [ ! -x "$XRAY_BIN" ]; then
+    echo -e "${C_RED}[!] Ошибка: Бинарник Xray не найден в /usr/local/x-ui/bin/${C_RESET}"
+    exit 1
+fi
+
+# Парсим как старый формат (Private key / Public key), так и новый формат Xray v25+/v26+ (PrivateKey / Password)
+X25519_OUTPUT=$("$XRAY_BIN" x25519 2>&1)
+KEYS_PAIR=$(X25519_OUTPUT="$X25519_OUTPUT" python3 - << 'PYEOF'
+import os, re, sys
+
+out = os.environ.get("X25519_OUTPUT", "")
+priv = re.search(r'Private(?:\s*key)?:\s*(\S+)', out, re.I)
+pub = re.search(r'(?:Public(?:\s*key)?|Password):\s*(\S+)', out, re.I)
+
+if not priv or not pub:
+    sys.exit(1)
+
+print(f"{priv.group(1)} {pub.group(1)}")
+PYEOF
+) || {
+    echo -e "${C_RED}[!] Ошибка: Не удалось распарсить ключи из 'xray x25519'. Вывод:${C_RESET}"
+    echo "$X25519_OUTPUT"
+    exit 1
+}
+
+PRIVATE_KEY=$(echo "$KEYS_PAIR" | awk '{print $1}')
+PUBLIC_KEY=$(echo "$KEYS_PAIR" | awk '{print $2}')
+
+if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
+    echo -e "${C_RED}[!] Ошибка: Получены пустые криптографические ключи.${C_RESET}"
+    exit 1
+fi
+
+# Ждём старта локального веб-сервера панели (до 15 секунд)
+for _ in $(seq 1 15); do
+    if is_port_busy "$PANEL_LOCAL_PORT"; then
+        break
+    fi
+    sleep 1
+done
+
+API_TOKEN=""
+if [ -r /etc/x-ui/install-result.env ]; then
+    API_TOKEN=$(grep -E '^XUI_API_TOKEN=' /etc/x-ui/install-result.env | cut -d'=' -f2- | tr -d "\"'" || true)
+fi
+if [ -z "$API_TOKEN" ]; then
+    API_TOKEN=$(/usr/local/x-ui/x-ui setting -getApiToken 2>/dev/null | awk -F': ' '/apiToken:/{print $2}' | tr -d '[:space:]' || true)
+fi
+
+# Пытаемся создать/обновить Inbound через официальный локальный HTTP API (Bearer Token -> CSRF+Cookie -> SQLite fallback)
+export RF_PORT="$PANEL_LOCAL_PORT"
+export RF_SLUG="$PANEL_SECRET_SLUG"
+export RF_USER="$PANEL_USERNAME"
+export RF_PASS="$PANEL_PASSWORD"
+export RF_TOKEN="$API_TOKEN"
+export RF_UUID="$CLIENT_UUID"
+export RF_DONOR="$SELECTED_DONOR"
+export RF_PRIV="$PRIVATE_KEY"
+export RF_PUB="$PUBLIC_KEY"
+export RF_SID="$SHORT_ID"
+export RF_FP="$CLIENT_FP"
+
+API_RESULT=$(python3 - << 'PYEOF'
+import http.cookiejar
 import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
-db_path = "/etc/x-ui/x-ui.db"
-conn = sqlite3.connect(db_path)
-cur = conn.cursor()
+port = os.environ["RF_PORT"]
+slug = os.environ["RF_SLUG"].strip("/")
+username = os.environ["RF_USER"]
+password = os.environ["RF_PASS"]
+token = os.environ.get("RF_TOKEN", "")
 
-# 1. Настройка таблицы settings (Веб-панель слушает только локальный сокет!)
-settings_updates = [
-    ("webPort", "${PANEL_LOCAL_PORT}"),
-    ("webCertFile", ""),
-    ("webKeyFile", ""),
-    ("webBasePath", "${PANEL_SECRET_PATH}"),
-    ("webListen", "127.0.0.1"), # Привязка к localhost — админка закрыта от Интернета!
-    ("username", "${PANEL_USERNAME}"),
-    ("password", "${PANEL_PASSWORD}")
-]
+base_url = f"http://127.0.0.1:{port}/{slug}" if slug else f"http://127.0.0.1:{port}"
 
-for key, val in settings_updates:
-    cur.execute("SELECT count(*) FROM settings WHERE key = ?", (key,))
-    if cur.fetchone()[0] > 0:
-        cur.execute("UPDATE settings SET value = ? WHERE key = ?", (val, key))
-    else:
-        cur.execute("INSERT INTO settings (key, value) VALUES (?, ?)", (key, val))
-
-# 2. Создание или обновление Inbound VLESS-REALITY (порт 443)
 inbound_settings = {
     "clients": [
         {
-            "id": "${CLIENT_UUID}",
+            "id": os.environ["RF_UUID"],
             "flow": "xtls-rprx-vision",
             "email": "forge_user@reality.local",
             "limitIp": 0,
@@ -248,87 +479,266 @@ inbound_settings = {
             "enable": True,
             "tgId": "",
             "subId": "",
-            "reset": 0
+            "reset": 0,
         }
     ],
     "decryption": "none",
-    "fallbacks": []
+    "fallbacks": [],
 }
 
 stream_settings = {
     "network": "tcp",
     "security": "reality",
+    "externalProxy": [],
     "realitySettings": {
         "show": False,
         "xver": 0,
-        "dest": "${SELECTED_DONOR}:443",
-        "serverNames": ["${SELECTED_DONOR}"],
-        "privateKey": "${PRIVATE_KEY}",
+        "dest": f"{os.environ['RF_DONOR']}:443",
+        "serverNames": [os.environ["RF_DONOR"]],
+        "privateKey": os.environ["RF_PRIV"],
         "minClientVer": "",
         "maxClientVer": "",
         "maxTimeDiff": 0,
-        "shortIds": ["${SHORT_ID}"],
+        "shortIds": [os.environ["RF_SID"]],
         "settings": {
-            "publicKey": "${PUBLIC_KEY}",
-            "fingerprint": "chrome",
+            "publicKey": os.environ["RF_PUB"],
+            "fingerprint": os.environ["RF_FP"],
             "serverName": "",
-            "spiderX": ""
-        }
+            "spiderX": "/",
+        },
     },
     "tcpSettings": {
         "acceptProxyProtocol": False,
-        "header": {
-            "type": "none"
-        }
-    }
+        "header": {"type": "none"},
+    },
 }
 
 sniffing_settings = {
     "enabled": True,
     "destOverride": ["http", "tls", "quic"],
     "metadataOnly": False,
-    "routeOnly": False
+    "routeOnly": False,
 }
 
-# Проверяем, есть ли уже inbound на порту 443
+payload = {
+    "up": 0,
+    "down": 0,
+    "total": 0,
+    "remark": "Reality-Forge-Vision",
+    "enable": True,
+    "expiryTime": 0,
+    "listen": "",
+    "port": 443,
+    "protocol": "vless",
+    "settings": json.dumps(inbound_settings),
+    "streamSettings": json.dumps(stream_settings),
+    "sniffing": json.dumps(sniffing_settings),
+}
+
+def call_api(opener, method, path, body=None, headers=None):
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
+    with opener.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def apply_via_opener(opener, extra_headers=None):
+    list_res = call_api(opener, "GET", "/panel/api/inbounds/list", headers=extra_headers)
+    if not list_res.get("success"):
+        return False
+    existing_id = None
+    for item in list_res.get("obj") or []:
+        if item.get("port") == 443:
+            existing_id = item.get("id")
+            break
+    if existing_id is not None:
+        res = call_api(opener, "POST", f"/panel/api/inbounds/update/{existing_id}", payload, headers=extra_headers)
+    else:
+        res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
+    return bool(res.get("success"))
+
+# 1. Пробуем Bearer API Token
+if token:
+    try:
+        opener = urllib.request.build_opener()
+        if apply_via_opener(opener, {"Authorization": f"Bearer {token}"}):
+            print("API_OK")
+            sys.exit(0)
+    except Exception:
+        pass
+
+# 2. Пробуем Cookie + CSRF логин
+try:
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    csrf_token = ""
+    try:
+        with opener.open(f"{base_url}/", timeout=10) as r:
+            html = r.read().decode("utf-8", errors="ignore")
+            m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+            if m:
+                csrf_token = m.group(1)
+    except Exception:
+        pass
+
+    if not csrf_token:
+        try:
+            with opener.open(f"{base_url}/csrf-token", timeout=5) as r:
+                d = json.loads(r.read().decode("utf-8"))
+                csrf_token = d.get("token") or d.get("csrfToken") or ""
+        except Exception:
+            pass
+
+    login_headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Origin": f"http://127.0.0.1:{port}",
+        "Referer": f"{base_url}/",
+    }
+    if csrf_token:
+        login_headers["x-csrf-token"] = csrf_token
+
+    form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}/login", data=form, headers=login_headers, method="POST")
+    with opener.open(req, timeout=10) as resp:
+        login_res = json.loads(resp.read().decode("utf-8"))
+        if login_res.get("success"):
+            if apply_via_opener(opener, {"x-csrf-token": csrf_token} if csrf_token else None):
+                print("API_OK")
+                sys.exit(0)
+except Exception:
+    pass
+
+print("API_FALLBACK")
+PYEOF
+) || API_RESULT="API_FALLBACK"
+
+if [ "$API_RESULT" != "API_OK" ]; then
+    echo -e "  ${C_YELLOW}» Локальный API недоступен, применяем конфигурацию напрямую в x-ui.db...${C_RESET}"
+    systemctl stop x-ui > /dev/null 2>&1 || true
+    python3 - << 'PYEOF'
+import json
+import os
+import sqlite3
+
+db_path = "/etc/x-ui/x-ui.db"
+conn = sqlite3.connect(db_path)
+cur = conn.cursor()
+
+inbound_settings = {
+    "clients": [
+        {
+            "id": os.environ["RF_UUID"],
+            "flow": "xtls-rprx-vision",
+            "email": "forge_user@reality.local",
+            "limitIp": 0,
+            "totalGB": 0,
+            "expiryTime": 0,
+            "enable": True,
+            "tgId": "",
+            "subId": "",
+            "reset": 0,
+        }
+    ],
+    "decryption": "none",
+    "fallbacks": [],
+}
+
+stream_settings = {
+    "network": "tcp",
+    "security": "reality",
+    "externalProxy": [],
+    "realitySettings": {
+        "show": False,
+        "xver": 0,
+        "dest": f"{os.environ['RF_DONOR']}:443",
+        "serverNames": [os.environ["RF_DONOR"]],
+        "privateKey": os.environ["RF_PRIV"],
+        "minClientVer": "",
+        "maxClientVer": "",
+        "maxTimeDiff": 0,
+        "shortIds": [os.environ["RF_SID"]],
+        "settings": {
+            "publicKey": os.environ["RF_PUB"],
+            "fingerprint": os.environ["RF_FP"],
+            "serverName": "",
+            "spiderX": "/",
+        },
+    },
+    "tcpSettings": {
+        "acceptProxyProtocol": False,
+        "header": {"type": "none"},
+    },
+}
+
+sniffing_settings = {
+    "enabled": True,
+    "destOverride": ["http", "tls", "quic"],
+    "metadataOnly": False,
+    "routeOnly": False,
+}
+
+cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1")
+u_row = cur.fetchone()
+admin_id = u_row[0] if u_row else 1
+
 cur.execute("SELECT id FROM inbounds WHERE port = 443")
 row = cur.fetchone()
 
 if row:
-    cur.execute("""
-        UPDATE inbounds 
-        SET protocol = 'vless', 
-            settings = ?, 
-            stream_settings = ?, 
-            sniffing = ?, 
-            remark = 'Reality-Forge-Vision',
-            enable = 1
-        WHERE port = 443
-    """, (json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)))
+    inbound_id = row[0]
+    cur.execute(
+        """
+        UPDATE inbounds
+        SET user_id = ?, protocol = 'vless', settings = ?, stream_settings = ?, sniffing = ?,
+            remark = 'Reality-Forge-Vision', enable = 1
+        WHERE id = ?
+        """,
+        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings), inbound_id),
+    )
 else:
-    cur.execute("""
+    cur.execute(
+        """
         INSERT INTO inbounds (
-            user_id, up, down, total, remark, enable, port, protocol, 
+            user_id, up, down, total, remark, enable, port, protocol,
             settings, stream_settings, tag, sniffing
-        ) VALUES (
-            0, 0, 0, 0, 'Reality-Forge-Vision', 1, 443, 'vless',
-            ?, ?, 'inbound-443', ?
+        ) VALUES (?, 0, 0, 0, 'Reality-Forge-Vision', 1, 443, 'vless', ?, ?, 'inbound-443', ?)
+        """,
+        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)),
+    )
+    inbound_id = cur.lastrowid
+
+# Синхронизируем client_traffics для корректного учёта статистики клиента
+cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='client_traffics'")
+if cur.fetchone():
+    cur.execute("SELECT id FROM client_traffics WHERE email = ?", ("forge_user@reality.local",))
+    if cur.fetchone():
+        cur.execute("UPDATE client_traffics SET inbound_id = ?, enable = 1 WHERE email = ?", (inbound_id, "forge_user@reality.local"))
+    else:
+        cur.execute(
+            """
+            INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
+            VALUES (?, 1, 'forge_user@reality.local', 0, 0, 0, 0, 0)
+            """,
+            (inbound_id,),
         )
-    """, (json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)))
 
 conn.commit()
 conn.close()
 PYEOF
+    systemctl start x-ui
+fi
 
-# Запуск службы x-ui с новой конфигурацией
-systemctl start x-ui
-echo -e "  » Ядро Xray и панель 3x-ui успешно сконфигурированы."
+echo -e "  » Ядро Xray и Inbound VLESS-REALITY успешно сконфигурированы."
 
-# 7. Настройка файрвола (UFW) и защиты Fail2ban
-echo -e "\n${C_CYAN}[7/8]${C_RESET} Настройка файрвола (UFW) и системы предотвращения вторжений..."
+# 7. Настройка файрвола (UFW) и Fail2ban
+echo -e "\n${C_CYAN}[7/8]${C_RESET} Настройка файрвола (UFW) и Fail2ban..."
 
-# Определение порта SSH
-SSH_PORT=$(ss -tlpn | grep sshd | awk '{print $4}' | awk -F':' '{print $NF}' | head -n1 || echo "22")
+SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}' || true)
+if [ -z "$SSH_PORT" ]; then
+    SSH_PORT=$(ss -tlpn | grep sshd | awk '{print $4}' | awk -F':' '{print $NF}' | head -n1 || echo "22")
+fi
 SSH_PORT=${SSH_PORT:-22}
 
 ufw --force reset > /dev/null 2>&1 || true
@@ -336,26 +746,34 @@ ufw default deny incoming > /dev/null
 ufw default allow outgoing > /dev/null
 ufw allow "${SSH_PORT}/tcp" comment "SSH Port" > /dev/null
 ufw allow 443/tcp comment "VLESS-REALITY HTTPS" > /dev/null
-ufw allow 443/udp comment "VLESS-REALITY QUIC" > /dev/null
 ufw --force enable > /dev/null
 
-# Настройка fail2ban для защиты SSH
 systemctl enable fail2ban > /dev/null 2>&1 || true
 systemctl restart fail2ban > /dev/null 2>&1 || true
 
-echo -e "  » Файрвол UFW активен:"
-echo -e "    - Открыт SSH (порт ${SSH_PORT})"
-echo -e "    - Открыт VLESS-REALITY (порт 443)"
-echo -e "    - ${C_GREEN}Порт веб-панели (${PANEL_LOCAL_PORT}) ЗАКРЫТ снаружи${C_RESET} (доступ только по SSH-туннелю)"
+# Контрольная проверка прослушивания 443-го порта процессом Xray
+LISTENING_443=0
+for _ in $(seq 1 8); do
+    if ss -tlpn | grep -q ':443\b'; then
+        LISTENING_443=1
+        break
+    fi
+    sleep 1
+done
 
-# 8. Генерация VLESS-ссылки и QR-кода
+echo -e "  » Файрвол UFW активен:"
+echo -e "    - Открыт SSH: порт ${SSH_PORT}/tcp"
+echo -e "    - Открыт VLESS-REALITY: порт 443/tcp (статус сокета: $([ "$LISTENING_443" -eq 1 ] && echo 'LISTEN' || echo 'ОЖИДАНИЕ'))"
+echo -e "    - ${C_GREEN}Порт веб-панели (${PANEL_LOCAL_PORT}) закрыт снаружи${C_RESET} (привязка к 127.0.0.1)"
+
+# 8. Генерация клиентской ссылки, QR-кода и сохранение реквизитов
 echo -e "\n${C_CYAN}[8/8]${C_RESET} Генерация клиентской ссылки и QR-кода..."
 
-REMARK="Reality-Forge-${COUNTRY_CODE^^}"
-VLESS_LINK="vless://${CLIENT_UUID}@${SERVER_IP}:443?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${SELECTED_DONOR}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK}"
+REMARK="Reality-Forge-${COUNTRY_CODE}"
+VLESS_LINK="vless://${CLIENT_UUID}@${SERVER_IP}:443?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${CLIENT_FP}&sni=${SELECTED_DONOR}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK}"
 
-# Ссылка умной маршрутизации SplitStream Turbo (Happ)
-ROUTING_BASE64="eyJHZW9zaXRlVXJsIjoiaHR0cHM6XC9cL2docHJveHkubmV0XC9odHRwczpcL1wvZ2l0aHViLmNvbVwva2VwbGVyMTAzYlwvZ2VvLWZvci1ydS1vbmx5XC9yZWxlYXNlc1wvZG93bmxvYWRcL2xhdGVzdFwvZ2Vvc2l0ZS5kYXQiLCJEaXJlY3RJcCI6WyIxMC4wLjAuMFwvOCIsIjEwMC42NC4wLjBcLzEwIiwiMTcyLjE2LjAuMFwvMTIiLCIxOTIuMTY4LjAuMFwvMTYiLCIxNjkuMjU0LjAuMFwvMTYiLCIyMjQuMC4wLjBcLzQiLCIyNTUuMjU1LjI1NS4yNTUiLCJnZW9pcDpnZW9pcC1ydS1kb21lc3RpYyIsImdlb2lwOnByaXZhdGUiXSwiRG9tZXN0aWNETlNJcCI6IjEuMC4wLjEiLCJGYWtlRG5zIjp0cnVlLCJSb3V0ZU9yZGVyIjoiYmxvY2stZGlyZWN0LXByb3h5IiwiRG9tYWluU3RyYXRlZ3kiOiJJUElmTm9uTWF0Y2giLCJMYXN0VXBkYXRlZCI6MTc3NTIxNjMzMiwiQmxvY2tTaXRlcyI6W10sIlVzZUNodW5rRmlsZXMiOnRydWUsIlByb3h5SXAiOltdLCJHZW9pcFVybCI6Imh0dHBzOlwvXC9naHByb3h5Lm5ldFwvaHR0cHM6XC9cL2dpdGh1Yi5jb21cL2tlcGxlcjEwM2JcL2dlby1mb3ItcnUtb25seVwvcmVsZWFzZXNcL2Rvd25sb2FkXC9sYXRlc3RcL2dlb2lwLmRhdCIsIlJlbW90ZUROU0lwIjoiMS4xLjEuMSIsIkdsb2JhbFByb3h5Ijp0cnVlLCJCbG9ja0lwIjpbXSwiTmFtZSI6IlNwbGl0U3RyZWFtIFR1cmJvIFJVIiwiUmVtb3RlRE5TVHlwZSI6IkRvVSIsIlJlbW90ZUROU0RvbWFpbiI6Imh0dHBzOlwvXC9jbG91ZGZsYXJlLWRucy5jb21cL2Rucy1xdWVyeSIsIlByb3h5U2l0ZXMiOltdLCJEbnNIb3N0cyI6eyJjbG91ZGZsYXJlLWRucy5jb20iOiIxLjEuMS4xIiwiZG5zLmdvb2dsZSI6IjguOC44LjgifSwiRG9tZXN0aWNETlNUeXBlIjoiRG9VIiwiRGlyZWN0U2l0ZXMiOlsiZ2Vvc2l0ZTp2ayIsImdlb3NpdGU6a2lub3BvaXNrIiwiZ2Vvc2l0ZTphdmlhc2FsZXMiLCJnZW9zaXRlOmRyd2ViIiwiZ2Vvc2l0ZTp3aWxkYmVycmllcyIsImdlb3NpdGU6cnV0dWJlIiwiZ2Vvc2l0ZTpvem9uIiwiZ2Vvc2l0ZTp3aW5rIiwiZ2Vvc2l0ZToyZ2lzIiwiZ2Vvc2l0ZTprYXNwZXJza3kiLCJnZW9zaXRlOm9rIiwiZ2Vvc2l0ZTp5YW5kZXgiLCJnZW9zaXRlOm9ra28iLCJnZW9zaXRlOmF2aXRvIiwiZ2Vvc2l0ZTptb3NtZXRybyIsImdlb3NpdGU6ZHplbiIsImdlb3NpdGU6bWFpbHJ1IiwiZ2Vvc2l0ZTptYWlscnUtZ3JvdXAiLCJnZW9zaXRlOmNhdGVnb3J5LXRyYXZlbC1ydSIsImdlb3NpdGU6eDUiLCJnZW9zaXRlOmNhdGVnb3J5LWdvdi1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktZW50ZXJ0YWlubWVudC1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktcmV0YWlsLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1tZWRpY2luZS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktbWVkaWEtcnUiLCJnZW9zaXRlOmNhdGVnb3J5LWVjb21tZXJjZS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktcnUiLCJnZW9zaXRlOmNhdGVnb3J5LWJhbmstcnUiXSwiRG9tZXN0aWNETlNEb21haW4iOiJodHRwczpcL1wvZG5zLmdvb2dsZVwvZG5zLXF1ZXJ5In0="
+# Ссылка умной маршрутизации SplitStream Turbo RU (Happ, прямые ссылки без сторонних прокси)
+ROUTING_BASE64="eyJHZW9zaXRlVXJsIjoiaHR0cHM6XC9cL2dpdGh1Yi5jb21cL2tlcGxlcjEwM2JcL2dlby1mb3ItcnUtb25seVwvcmVsZWFzZXNcL2Rvd25sb2FkXC9sYXRlc3RcL2dlb3NpdGUuZGF0IiwiRGlyZWN0SXAiOlsiMTAuMC4wLjBcLzgiLCIxMDAuNjQuMC4wXC8xMCIsIjE3Mi4xNi4wLjBcLzEyIiwiMTkyLjE2OC4wLjBcLzE2IiwiMTY5LjI1NC4wLjBcLzE2IiwiMjI0LjAuMC4wXC80IiwiMjU1LjI1NS4yNTUuMjU1IiwiZ2VvaXA6Z2VvaXAtcnUtZG9tZXN0aWMiLCJnZW9pcDpwcml2YXRlIl0sIkRvbWVzdGljRE5TSXAiOiIxLjAuMC4xIiwiRmFrZURucyI6dHJ1ZSwiUm91dGVPcmRlciI6ImJsb2NrLWRpcmVjdC1wcm94eSIsIkRvbWFpblN0cmF0ZWd5IjoiSVBJZk5vbk1hdGNoIiwiTGFzdFVwZGF0ZWQiOjE3NzUyMTYzMzIsIkJsb2NrU2l0ZXMiOltdLCJVc2VDaHVua0ZpbGVzIjp0cnVlLCJQcm94eUlwIjpbXSwiR2VvaXBVcmwiOiJodHRwczpcL1wvZ2l0aHViLmNvbVwva2VwbGVyMTAzYlwvZ2VvLWZvci1ydS1vbmx5XC9yZWxlYXNlc1wvZG93bmxvYWRcL2xhdGVzdFwvZ2VvaXAuZGF0IiwiUmVtb3RlRE5TSXAiOiIxLjEuMS4xIiwiR2xvYmFsUHJveHkiOnRydWUsIkJsb2NrSXAiOltdLCJOYW1lIjoiU3BsaXRTdHJlYW0gVHVyYm8gUlUiLCJSZW1vdGVETlNUeXBlIjoiRG9VIiwiUmVtb3RlRE5TRG9tYWluIjoiaHR0cHM6XC9cL2Nsb3VkZmxhcmUtZG5zLmNvbVwvZG5zLXF1ZXJ5IiwiUHJveHlTaXRlcyI6W10sIkRuc0hvc3RzIjp7ImNsb3VkZmxhcmUtZG5zLmNvbSI6IjEuMS4xLjEiLCJkbnMuZ29vZ2xlIjoiOC44LjguOCJ9LCJEb21lc3RpY0ROU1R5cGUiOiJEb1UiLCJEaXJlY3RTaXRlcyI6WyJnZW9zaXRlOnZrIiwiZ2Vvc2l0ZTpraW5vcG9pc2siLCJnZW9zaXRlOmF2aWFzYWxlcyIsImdlb3NpdGU6ZHJ3ZWIiLCJnZW9zaXRlOndpbGRiZXJyaWVzIiwiZ2Vvc2l0ZTpydXR1YmUiLCJnZW9zaXRlOm96b24iLCJnZW9zaXRlOndpbmsiLCJnZW9zaXRlOjJnaXMiLCJnZW9zaXRlOmthc3BlcnNreSIsImdlb3NpdGU6b2siLCJnZW9zaXRlOnlhbmRleCIsImdlb3NpdGU6b2trbyIsImdlb3NpdGU6YXZpdG8iLCJnZW9zaXRlOm1vc21ldHJvIiwiZ2Vvc2l0ZTpkemVuIiwiZ2Vvc2l0ZTptYWlscnUiLCJnZW9zaXRlOm1haWxydS1ncm91cCIsImdlb3NpdGU6Y2F0ZWdvcnktdHJhdmVsLXJ1IiwiZ2Vvc2l0ZTp4NSIsImdlb3NpdGU6Y2F0ZWdvcnktZ292LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1lbnRlcnRhaW5tZW50LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1yZXRhaWwtcnUiLCJnZW9zaXRlOmNhdGVnb3J5LW1lZGljaW5lLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1tZWRpYS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktZWNvbW1lcmNlLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktYmFuay1ydSJdLCJEb21lc3RpY0ROU0RvbWFpbiI6Imh0dHBzOlwvXC9kbnMuZ29vZ2xlXC9kbnMtcXVlcnkifQ=="
 HAPP_ROUTING_LINK="happ://routing/add/${ROUTING_BASE64}"
 
 CREDENTIALS_FILE="/root/reality-forge-credentials.txt"
@@ -367,6 +785,7 @@ cat > "$CREDENTIALS_FILE" << EOF
 IP сервера: ${SERVER_IP}
 Локация: ${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})
 Маскировочный донор REALITY: ${SELECTED_DONOR}
+uTLS Fingerprint: ${CLIENT_FP}
 
 --------------------------------------------------------------------------------
 1. ДОСТУП К ВЕБ-ПАНЕЛИ 3X-UI (ТОЛЬКО ЧЕРЕЗ SSH-ТУННЕЛЬ)
@@ -389,6 +808,7 @@ UUID: ${CLIENT_UUID}
 Public Key: ${PUBLIC_KEY}
 Short ID: ${SHORT_ID}
 SNI: ${SELECTED_DONOR}
+Fingerprint (fp): ${CLIENT_FP}
 Flow: xtls-rprx-vision
 
 Готовая ссылка:
@@ -404,15 +824,15 @@ EOF
 chmod 600 "$CREDENTIALS_FILE"
 
 # Итоговый экран успеха
-clear
+clear 2>/dev/null || true
 echo -e "${C_GREEN}"
 cat << "EOF"
-  ██████╗ ███████╗██████╗ ██╗      ██████╗ ██╗   ██╗███████╗██████╗ 
+  ██████╗ ███████╗██████╗ ██╗      ██████╗ ██╗   ██╗███████╗██████╗
   ██╔══██╗██╔════╝██╔══██╗██║     ██╔═══██╗╚██╗ ██╔╝██╔════╝██╔══██╗
   ██║  ██║█████╗  ██████╔╝██║     ██║   ██║ ╚████╔╝ █████╗  ██║  ██║
   ██║  ██║██╔══╝  ██╔═══╝ ██║     ██║   ██║  ╚██╔╝  ██╔══╝  ██║  ██║
   ██████╔╝███████╗██║     ███████╗╚██████╔╝   ██║   ███████╗██████╔╝
-  ╚═════╝ ╚══════╝╚═╝     ╚══════╝ ╚═════╝    ╚═╝   ╚══════╝╚═════╝ 
+  ╚═════╝ ╚══════╝╚═╝     ╚══════╝ ╚═════╝    ╚═╝   ╚══════╝╚═════╝
 EOF
 echo -e "${C_RESET}"
 echo -e "${C_BOLD}Установка успешно завершена! Ваш узел VLESS-REALITY полностью готов к работе.${C_RESET}\n"
@@ -442,8 +862,9 @@ echo -e "${C_CYAN}--------------------------------------------------------------
 echo -e "${C_BOLD}⚡ УМНАЯ МАРШРУТИЗАЦИЯ SPLITSTREAM TURBO ДЛЯ HAPP:${C_RESET}"
 echo -e "  » Ссылка для Happ: ${C_DIM}${HAPP_ROUTING_LINK}${C_RESET}"
 echo -e "  » Банки РФ, Госуслуги, Ozon, WB, Яндекс пойдут напрямую без потерь скорости."
-echo -e "  » YouTube (4K), Discord, Telegram, соцсети и заблокированные сайты пойдут через REALITY."
+echo -e "  » Зарубежные сервисы и заблокированные сайты пойдут через REALITY."
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}"
 
+echo -e "Совет: проверьте на домашнем ПК без VPN, что донор открывается: ${C_DIM}curl -sI https://${SELECTED_DONOR}${C_RESET}"
 echo -e "Все реквизиты доступа сохранены в файл: ${C_GREEN}${CREDENTIALS_FILE}${C_RESET} (chmod 600)"
-echo -e "${C_GREEN}[✓] Развертывание завершено! Приятного свободного и безопасного интернета.${C_RESET}\n"
+echo -e "${C_GREEN}[✓] Развертывание завершено!${C_RESET}\n"
