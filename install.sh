@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.3.0) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Reality Forge (v1.3.1) — Автоматический установщик VLESS-REALITY + 3x-ui
 # Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
@@ -185,7 +185,7 @@ cat << "EOF"
                           |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.3.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.3.1 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
 echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
@@ -548,11 +548,13 @@ export RF_FP="$CLIENT_FP"
 export RF_REMARK="$INBOUND_REMARK"
 export RF_CLIENT="$CLIENT_NAME"
 
-API_RESULT=$(python3 - << 'PYEOF'
+SYNC_JSON=$(python3 - << 'PYEOF'
 import http.cookiejar
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -563,263 +565,9 @@ slug = os.environ["RF_SLUG"].strip("/")
 username = os.environ["RF_USER"]
 password = os.environ["RF_PASS"]
 token = os.environ.get("RF_TOKEN", "")
+block_ru = os.environ.get("RF_BLOCK_RU", "1") == "1"
 
 base_url = f"http://127.0.0.1:{port}/{slug}" if slug else f"http://127.0.0.1:{port}"
-
-inbound_settings = {
-    "clients": [
-        {
-            "id": os.environ["RF_UUID"],
-            "flow": "xtls-rprx-vision",
-            "email": os.environ["RF_CLIENT"],
-            "limitIp": 0,
-            "totalGB": 0,
-            "expiryTime": 0,
-            "enable": True,
-            "tgId": "",
-            "subId": "",
-            "reset": 0,
-        }
-    ],
-    "decryption": "none",
-    "fallbacks": [],
-}
-
-stream_settings = {
-    "network": "tcp",
-    "security": "reality",
-    "externalProxy": [],
-    "realitySettings": {
-        "show": False,
-        "xver": 0,
-        "dest": f"{os.environ['RF_DONOR']}:443",
-        "serverNames": [os.environ["RF_DONOR"]],
-        "privateKey": os.environ["RF_PRIV"],
-        "minClientVer": "",
-        "maxClientVer": "",
-        "maxTimeDiff": 0,
-        "shortIds": [os.environ["RF_SID"]],
-        "settings": {
-            "publicKey": os.environ["RF_PUB"],
-            "fingerprint": os.environ["RF_FP"],
-            "serverName": "",
-            "spiderX": "/",
-        },
-    },
-    "tcpSettings": {
-        "acceptProxyProtocol": False,
-        "header": {"type": "none"},
-    },
-}
-
-sniffing_settings = {
-    "enabled": True,
-    "destOverride": ["http", "tls", "quic"],
-    "metadataOnly": False,
-    "routeOnly": False,
-}
-
-payload = {
-    "up": 0,
-    "down": 0,
-    "total": 0,
-    "remark": os.environ["RF_REMARK"],
-    "enable": True,
-    "expiryTime": 0,
-    "listen": "",
-    "port": 443,
-    "protocol": "vless",
-    "settings": json.dumps(inbound_settings),
-    "streamSettings": json.dumps(stream_settings),
-    "sniffing": json.dumps(sniffing_settings),
-}
-
-def call_api(opener, method, path, body=None, headers=None):
-    req_headers = {"Content-Type": "application/json"}
-    if headers:
-        req_headers.update(headers)
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
-    with opener.open(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def call_form_api(opener, path, form_fields, headers=None):
-    import urllib.parse as _up
-    req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    if headers:
-        for k, v in headers.items():
-            if k.lower() != "content-type":
-                req_headers[k] = v
-    data = _up.urlencode(form_fields).encode("utf-8")
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method="POST")
-    with opener.open(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def build_updated_xray_template(raw_setting, block_ru):
-    # Поддержка строки и словаря для унифицированного обновления шаблона Xray
-    tpl = json.loads(raw_setting) if isinstance(raw_setting, str) else json.loads(json.dumps(raw_setting))
-    outbounds = tpl.get("outbounds")
-    if isinstance(outbounds, list) and not any(
-        isinstance(o, dict) and o.get("tag") == "blocked" for o in outbounds
-    ):
-        outbounds.append({"tag": "blocked", "protocol": "blackhole", "settings": {}})
-    routing = tpl.setdefault("routing", {})
-    rules = routing.get("rules")
-    if not isinstance(rules, list):
-        rules = []
-
-    cleaned_rules = []
-    for r in rules:
-        if not isinstance(r, dict):
-            cleaned_rules.append(r)
-            continue
-        is_old_ru = (
-            r.get("ruleTag") == "block russia"
-            or (r.get("outboundTag") == "blocked" and "geoip:ru" in (r.get("ip") or []))
-        )
-        if not is_old_ru:
-            cleaned_rules.append(r)
-
-    if not any(
-        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "geoip:private" in (r.get("ip") or [])
-        for r in cleaned_rules
-    ):
-        cleaned_rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"})
-
-    if not any(
-        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "bittorrent" in (r.get("protocol") or [])
-        for r in cleaned_rules
-    ):
-        cleaned_rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"})
-
-    if block_ru:
-        ru_rule = {
-            "type": "field",
-            "ip": ["geoip:ru"],
-            "domain": ["domain:ru", "domain:su", "domain:xn--p1ai"],
-            "outboundTag": "blocked",
-            "ruleTag": "block russia",
-        }
-        insert_idx = 0
-        for idx, r in enumerate(cleaned_rules):
-            if isinstance(r, dict) and "api" in (r.get("inboundTag") or []):
-                insert_idx = idx + 1
-                break
-        cleaned_rules.insert(insert_idx, ru_rule)
-
-    routing["rules"] = cleaned_rules
-    return json.dumps(tpl, ensure_ascii=False, indent=2)
-
-def apply_routing_via_opener(opener, extra_headers=None):
-    import os as _os
-    block_ru = _os.environ.get("RF_BLOCK_RU", "1") == "1"
-    xray_res = call_api(opener, "POST", "/panel/api/xray/", {}, headers=extra_headers)
-    if not xray_res.get("success"):
-        return False
-    obj = xray_res.get("obj") or {}
-    raw_setting = obj.get("xraySetting") or ""
-    outbound_test_url = obj.get("outboundTestUrl") or ""
-    if not raw_setting or raw_setting == "null":
-        def_res = call_api(opener, "GET", "/panel/api/xray/getDefaultJsonConfig", headers=extra_headers)
-        if not def_res.get("success") or not def_res.get("obj"):
-            return False
-        raw_setting = def_res.get("obj")
-    updated_json = build_updated_xray_template(raw_setting, block_ru)
-    form_fields = {"xraySetting": updated_json}
-    if outbound_test_url:
-        form_fields["outboundTestUrl"] = outbound_test_url
-    upd_res = call_form_api(opener, "/panel/api/xray/update", form_fields, headers=extra_headers)
-    return bool(upd_res.get("success"))
-
-def apply_via_opener(opener, extra_headers=None):
-    import sys as _sys
-    list_res = call_api(opener, "GET", "/panel/api/inbounds/list", headers=extra_headers)
-    if not list_res.get("success"):
-        return False
-    existing_id = None
-    for item in list_res.get("obj") or []:
-        if item.get("port") == 443:
-            existing_id = item.get("id")
-            break
-    if existing_id is not None:
-        res = call_api(opener, "POST", f"/panel/api/inbounds/update/{existing_id}", payload, headers=extra_headers)
-    else:
-        res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
-    if not res.get("success"):
-        return False
-    try:
-        if not apply_routing_via_opener(opener, extra_headers):
-            print("[!] Не удалось обновить правила маршрутизации 3x-ui через API.", file=_sys.stderr)
-    except Exception as _err:
-        print(f"[!] Ошибка применения правил маршрутизации 3x-ui: {_err}", file=_sys.stderr)
-    return True
-
-# 1. Пробуем Bearer API Token
-if token:
-    try:
-        opener = urllib.request.build_opener()
-        if apply_via_opener(opener, {"Authorization": f"Bearer {token}"}):
-            print("API_OK")
-            sys.exit(0)
-    except Exception:
-        pass
-
-# 2. Пробуем Cookie + CSRF логин
-try:
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-    csrf_token = ""
-    try:
-        with opener.open(f"{base_url}/", timeout=10) as r:
-            html = r.read().decode("utf-8", errors="ignore")
-            m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
-            if m:
-                csrf_token = m.group(1)
-    except Exception:
-        pass
-
-    if not csrf_token:
-        try:
-            with opener.open(f"{base_url}/csrf-token", timeout=5) as r:
-                d = json.loads(r.read().decode("utf-8"))
-                csrf_token = d.get("token") or d.get("csrfToken") or ""
-        except Exception:
-            pass
-
-    login_headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Origin": f"http://127.0.0.1:{port}",
-        "Referer": f"{base_url}/",
-    }
-    if csrf_token:
-        login_headers["x-csrf-token"] = csrf_token
-
-    form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
-    req = urllib.request.Request(f"{base_url}/login", data=form, headers=login_headers, method="POST")
-    with opener.open(req, timeout=10) as resp:
-        login_res = json.loads(resp.read().decode("utf-8"))
-        if login_res.get("success"):
-            if apply_via_opener(opener, {"x-csrf-token": csrf_token} if csrf_token else None):
-                print("API_OK")
-                sys.exit(0)
-except Exception:
-    pass
-
-print("API_FALLBACK")
-PYEOF
-) || API_RESULT="API_FALLBACK"
-
-if [ "$API_RESULT" != "API_OK" ]; then
-    echo -e "  ${C_YELLOW}» Локальный API недоступен, применяем конфигурацию напрямую в x-ui.db...${C_RESET}"
-    systemctl stop x-ui > /dev/null 2>&1 || true
-    python3 - << 'PYEOF'
-import json
-import os
-import sqlite3
-
-db_path = "/etc/x-ui/x-ui.db"
-conn = sqlite3.connect(db_path)
-cur = conn.cursor()
 
 inbound_settings = {
     "clients": [
@@ -877,59 +625,383 @@ sniffing_settings = {
 remark = os.environ["RF_REMARK"]
 client_email = os.environ["RF_CLIENT"]
 
-cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1")
-u_row = cur.fetchone()
-admin_id = u_row[0] if u_row else 1
+payload = {
+    "up": 0,
+    "down": 0,
+    "total": 0,
+    "remark": remark,
+    "enable": True,
+    "expiryTime": 0,
+    "listen": "",
+    "port": 443,
+    "protocol": "vless",
+    "settings": json.dumps(inbound_settings),
+    "streamSettings": json.dumps(stream_settings),
+    "sniffing": json.dumps(sniffing_settings),
+}
 
-cur.execute("SELECT id FROM inbounds WHERE port = 443")
-row = cur.fetchone()
+DEFAULT_XRAY_TEMPLATE = {
+    "api": {
+        "services": ["HandlerService", "LoggerService", "StatsService", "RoutingService"],
+        "tag": "api",
+    },
+    "inbounds": [
+        {
+            "listen": "127.0.0.1",
+            "port": 62789,
+            "protocol": "tunnel",
+            "settings": {"rewriteAddress": "127.0.0.1"},
+            "tag": "api",
+        }
+    ],
+    "log": {"access": "none", "dnsLog": False, "error": "", "loglevel": "warning", "maskAddress": ""},
+    "outbounds": [
+        {"protocol": "freedom", "settings": {}, "tag": "direct"},
+        {"protocol": "blackhole", "settings": {}, "tag": "blocked"},
+    ],
+    "policy": {
+        "levels": {"0": {"statsUserDownlink": True, "statsUserUplink": True}},
+        "system": {
+            "statsInboundDownlink": True,
+            "statsInboundUplink": True,
+            "statsOutboundDownlink": False,
+            "statsOutboundUplink": False,
+        },
+    },
+    "routing": {
+        "domainStrategy": "AsIs",
+        "rules": [
+            {"inboundTag": ["api"], "outboundTag": "api", "type": "field"},
+            {"ip": ["geoip:private"], "outboundTag": "blocked", "type": "field"},
+            {"outboundTag": "blocked", "protocol": ["bittorrent"], "type": "field"},
+        ],
+    },
+    "stats": {},
+}
 
-if row:
-    inbound_id = row[0]
-    cur.execute(
-        """
-        UPDATE inbounds
-        SET user_id = ?, protocol = 'vless', settings = ?, stream_settings = ?, sniffing = ?,
-            remark = ?, enable = 1
-        WHERE id = ?
-        """,
-        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings), remark, inbound_id),
-    )
-else:
-    cur.execute(
-        """
-        INSERT INTO inbounds (
-            user_id, up, down, total, remark, enable, port, protocol,
-            settings, stream_settings, tag, sniffing
-        ) VALUES (?, 0, 0, 0, ?, 1, 443, 'vless', ?, ?, 'inbound-443', ?)
-        """,
-        (admin_id, remark, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)),
-    )
-    inbound_id = cur.lastrowid
+def call_api(opener, method, path, body=None, headers=None):
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
+    with opener.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-# Синхронизируем client_traffics для корректного учёта статистики клиента
-cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='client_traffics'")
-if cur.fetchone():
-    cur.execute("DELETE FROM client_traffics WHERE inbound_id = ? AND email != ?", (inbound_id, client_email))
-    cur.execute("SELECT id FROM client_traffics WHERE email = ?", (client_email,))
-    if cur.fetchone():
-        cur.execute("UPDATE client_traffics SET inbound_id = ?, enable = 1 WHERE email = ?", (inbound_id, client_email))
-    else:
-        cur.execute(
-            """
-            INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
-            VALUES (?, 1, ?, 0, 0, 0, 0, 0)
-            """,
-            (inbound_id, client_email),
+def call_form_api(opener, path, form_fields, headers=None):
+    req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() != "content-type":
+                req_headers[k] = v
+    data = urllib.parse.urlencode(form_fields).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method="POST")
+    with opener.open(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def fetch_csrf(opener):
+    # В актуальном 3x-ui /csrf-token возвращает {"success": true, "obj": "<token>"}
+    try:
+        with opener.open(f"{base_url}/csrf-token", timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            tok = d.get("obj") or d.get("token") or d.get("csrfToken") or r.headers.get("x-csrf-token") or ""
+            if tok:
+                return str(tok)
+    except Exception:
+        pass
+    try:
+        with opener.open(f"{base_url}/", timeout=10) as r:
+            html = r.read().decode("utf-8", errors="ignore")
+            m = re.search(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+def build_updated_xray_template(raw_setting, block_ru_flag):
+    # Поддержка строки и словаря для унифицированного обновления шаблона Xray
+    tpl = json.loads(raw_setting) if isinstance(raw_setting, str) else json.loads(json.dumps(raw_setting))
+    outbounds = tpl.get("outbounds")
+    if isinstance(outbounds, list) and not any(
+        isinstance(o, dict) and o.get("tag") == "blocked" for o in outbounds
+    ):
+        outbounds.append({"tag": "blocked", "protocol": "blackhole", "settings": {}})
+    routing = tpl.setdefault("routing", {})
+    rules = routing.get("rules")
+    if not isinstance(rules, list):
+        rules = []
+
+    cleaned_rules = []
+    for r in rules:
+        if not isinstance(r, dict):
+            cleaned_rules.append(r)
+            continue
+        is_old_ru = (
+            r.get("ruleTag") == "block russia"
+            or (r.get("outboundTag") == "blocked" and "geoip:ru" in (r.get("ip") or []))
         )
+        if not is_old_ru:
+            cleaned_rules.append(r)
 
-conn.commit()
-conn.close()
+    if not any(
+        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "geoip:private" in (r.get("ip") or [])
+        for r in cleaned_rules
+    ):
+        cleaned_rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"})
+
+    if not any(
+        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "bittorrent" in (r.get("protocol") or [])
+        for r in cleaned_rules
+    ):
+        cleaned_rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"})
+
+    if block_ru_flag:
+        ru_rule = {
+            "type": "field",
+            "ip": ["geoip:ru"],
+            "domain": ["domain:ru", "domain:su", "domain:xn--p1ai"],
+            "outboundTag": "blocked",
+            "ruleTag": "block russia",
+        }
+        insert_idx = 0
+        for idx, r in enumerate(cleaned_rules):
+            if isinstance(r, dict) and "api" in (r.get("inboundTag") or []):
+                insert_idx = idx + 1
+                break
+        cleaned_rules.insert(insert_idx, ru_rule)
+
+    routing["rules"] = cleaned_rules
+    return json.dumps(tpl, ensure_ascii=False, indent=2)
+
+def apply_routing_via_opener(opener, extra_headers=None):
+    xray_res = call_api(opener, "POST", "/panel/api/xray/", {}, headers=extra_headers)
+    if not xray_res.get("success"):
+        return False, xray_res.get("msg") or "API /panel/api/xray/ error"
+
+    # В 3x-ui (XraySettingController.getXraySetting) obj сериализуется как JSON-строка
+    obj = xray_res.get("obj")
+    if isinstance(obj, str):
+        obj = json.loads(obj) if obj.strip() else {}
+    if not isinstance(obj, dict):
+        obj = {}
+
+    raw_setting = obj.get("xraySetting") or ""
+    outbound_test_url = obj.get("outboundTestUrl") or ""
+    if not raw_setting or raw_setting == "null":
+        def_res = call_api(opener, "GET", "/panel/api/xray/getDefaultJsonConfig", headers=extra_headers)
+        if not def_res.get("success") or not def_res.get("obj"):
+            return False, def_res.get("msg") or "getDefaultJsonConfig failed"
+        raw_setting = def_res.get("obj")
+
+    updated_json = build_updated_xray_template(raw_setting, block_ru)
+    form_fields = {"xraySetting": updated_json}
+    if outbound_test_url:
+        form_fields["outboundTestUrl"] = outbound_test_url
+    upd_res = call_form_api(opener, "/panel/api/xray/update", form_fields, headers=extra_headers)
+    if upd_res.get("success"):
+        return True, ""
+    return False, upd_res.get("msg") or "/panel/api/xray/update failed"
+
+def apply_via_opener(opener, extra_headers=None):
+    list_res = call_api(opener, "GET", "/panel/api/inbounds/list", headers=extra_headers)
+    if not list_res.get("success"):
+        return False, False, list_res.get("msg") or "inbounds/list failed"
+    existing_id = None
+    for item in list_res.get("obj") or []:
+        if item.get("port") == 443:
+            existing_id = item.get("id")
+            break
+    if existing_id is not None:
+        res = call_api(opener, "POST", f"/panel/api/inbounds/update/{existing_id}", payload, headers=extra_headers)
+    else:
+        res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
+    if not res.get("success"):
+        return False, False, res.get("msg") or "inbounds add/update failed"
+    try:
+        r_ok, r_err = apply_routing_via_opener(opener, extra_headers)
+        return True, r_ok, r_err
+    except Exception as err:
+        return True, False, str(err)
+
+def apply_sqlite_fallback(need_inbound, need_routing):
+    subprocess.run(["systemctl", "stop", "x-ui"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    conn = None
+    try:
+        conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+        cur = conn.cursor()
+
+        if need_inbound:
+            cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1")
+            u_row = cur.fetchone()
+            admin_id = u_row[0] if u_row else 1
+
+            cur.execute("SELECT id FROM inbounds WHERE port = 443")
+            row = cur.fetchone()
+            if row:
+                inbound_id = row[0]
+                cur.execute(
+                    """
+                    UPDATE inbounds
+                    SET user_id = ?, protocol = 'vless', settings = ?, stream_settings = ?, sniffing = ?,
+                        remark = ?, enable = 1
+                    WHERE id = ?
+                    """,
+                    (
+                        admin_id,
+                        json.dumps(inbound_settings),
+                        json.dumps(stream_settings),
+                        json.dumps(sniffing_settings),
+                        remark,
+                        inbound_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO inbounds (
+                        user_id, up, down, total, remark, enable, port, protocol,
+                        settings, stream_settings, tag, sniffing
+                    ) VALUES (?, 0, 0, 0, ?, 1, 443, 'vless', ?, ?, 'inbound-443', ?)
+                    """,
+                    (
+                        admin_id,
+                        remark,
+                        json.dumps(inbound_settings),
+                        json.dumps(stream_settings),
+                        json.dumps(sniffing_settings),
+                    ),
+                )
+                inbound_id = cur.lastrowid
+
+            # Синхронизируем client_traffics для корректного учёта статистики клиента
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='client_traffics'")
+            if cur.fetchone():
+                cur.execute("DELETE FROM client_traffics WHERE inbound_id = ? AND email != ?", (inbound_id, client_email))
+                cur.execute("SELECT id FROM client_traffics WHERE email = ?", (client_email,))
+                if cur.fetchone():
+                    cur.execute("UPDATE client_traffics SET inbound_id = ?, enable = 1 WHERE email = ?", (inbound_id, client_email))
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
+                        VALUES (?, 1, ?, 0, 0, 0, 0, 0)
+                        """,
+                        (inbound_id, client_email),
+                    )
+
+        if need_routing:
+            cur.execute("SELECT id, value FROM settings WHERE key = 'xrayTemplateConfig' ORDER BY id ASC LIMIT 1")
+            s_row = cur.fetchone()
+            raw_tpl = s_row[1] if (s_row and s_row[1] and s_row[1].strip()) else DEFAULT_XRAY_TEMPLATE
+            updated_tpl = build_updated_xray_template(raw_tpl, block_ru)
+            if s_row:
+                cur.execute("UPDATE settings SET value = ? WHERE id = ?", (updated_tpl, s_row[0]))
+            else:
+                cur.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (updated_tpl,))
+
+        conn.commit()
+        return True, ""
+    except Exception as err:
+        return False, str(err)
+    finally:
+        if conn is not None:
+            conn.close()
+        subprocess.run(["systemctl", "start", "x-ui"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+mode = "error"
+inbound_done = False
+routing_done = False
+last_err = ""
+
+# 1. Пробуем Bearer API Token
+if token:
+    try:
+        opener = urllib.request.build_opener()
+        inb_ok, r_ok, r_err = apply_via_opener(opener, {"Authorization": f"Bearer {token}"})
+        if inb_ok:
+            inbound_done = True
+            mode = "api_bearer"
+            if r_ok:
+                routing_done = True
+            else:
+                last_err = r_err
+    except Exception as err:
+        last_err = str(err)
+
+# 2. Если inbound или routing ещё не применены — пробуем Cookie + CSRF логин
+if not (inbound_done and routing_done):
+    try:
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        csrf_token = fetch_csrf(opener)
+        login_headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": f"http://127.0.0.1:{port}",
+            "Referer": f"{base_url}/",
+        }
+        if csrf_token:
+            login_headers["x-csrf-token"] = csrf_token
+
+        form = urllib.parse.urlencode({"username": username, "password": password}).encode("utf-8")
+        req = urllib.request.Request(f"{base_url}/login", data=form, headers=login_headers, method="POST")
+        with opener.open(req, timeout=10) as resp:
+            login_res = json.loads(resp.read().decode("utf-8"))
+            if login_res.get("success"):
+                csrf_after = fetch_csrf(opener) or csrf_token
+                extra = {"x-csrf-token": csrf_after} if csrf_after else None
+                inb_ok, r_ok, r_err = apply_via_opener(opener, extra)
+                if inb_ok:
+                    inbound_done = True
+                    mode = "api_session"
+                    if r_ok:
+                        routing_done = True
+                        last_err = ""
+                    elif r_err:
+                        last_err = r_err
+    except Exception as err:
+        if not last_err:
+            last_err = str(err)
+
+# 3. Если через HTTP API не удалось применить inbound или routing — fallback напрямую в x-ui.db
+if not (inbound_done and routing_done):
+    need_inb = not inbound_done
+    need_rt = not routing_done
+    fb_ok, fb_err = apply_sqlite_fallback(need_inb, need_rt)
+    if fb_ok:
+        inbound_done = True
+        routing_done = True
+        last_err = ""
+        mode = "sqlite_fallback" if need_inb else f"{mode}+sqlite_routing"
+    elif not inbound_done:
+        mode = "error"
+        last_err = fb_err or last_err
+    elif not routing_done:
+        last_err = fb_err or last_err
+
+print(json.dumps({
+    "mode": mode,
+    "inbound_ok": inbound_done,
+    "routing_ok": routing_done,
+    "routing_err": last_err,
+}, ensure_ascii=False))
 PYEOF
-    systemctl start x-ui
+) || SYNC_JSON='{"mode":"error","inbound_ok":false,"routing_ok":false,"routing_err":"python error"}'
+
+API_MODE=$(echo "$SYNC_JSON" | jq -r '.mode // "error"' 2>/dev/null || echo "error")
+INBOUND_APPLIED=$(echo "$SYNC_JSON" | jq -r 'if .inbound_ok then "1" else "0" end' 2>/dev/null || echo "0")
+ROUTING_APPLIED=$(echo "$SYNC_JSON" | jq -r 'if .routing_ok then "1" else "0" end' 2>/dev/null || echo "0")
+ROUTING_ERR=$(echo "$SYNC_JSON" | jq -r '.routing_err // ""' 2>/dev/null || true)
+
+if [ "$INBOUND_APPLIED" != "1" ]; then
+    echo -e "${C_RED}[!] Ошибка настройки Inbound в 3x-ui (${ROUTING_ERR}).${C_RESET}"
+    exit 1
 fi
 
-echo -e "  » Ядро Xray и Inbound VLESS-REALITY успешно сконфигурированы."
+echo -e "  » Ядро Xray и Inbound VLESS-REALITY успешно сконфигурированы (режим: ${API_MODE})."
+if [ "$ROUTING_APPLIED" != "1" ]; then
+    echo -e "  ${C_YELLOW}[!] Предупреждение политики Рунета: ${ROUTING_ERR}${C_RESET}"
+fi
 
 # 7. Настройка файрвола (UFW) и Fail2ban
 echo -e "\n${C_CYAN}[7/8]${C_RESET} Настройка файрвола (UFW) и Fail2ban..."
@@ -976,9 +1048,17 @@ ROUTING_BASE64="eyJOYW1lIjoiUlUgRGlyZWN0IChSZWFsaXR5IEZvcmdlKSIsIkRpcmVjdElwIjpb
 HAPP_ROUTING_LINK="happ://routing/add/${ROUTING_BASE64}"
 
 if [ "$BLOCK_RU" -eq 1 ]; then
-    RU_POLICY_TEXT="Закрыт на сервере (block russia — рекомендуется для защиты VPS)"
+    if [ "${ROUTING_APPLIED:-0}" = "1" ]; then
+        RU_POLICY_TEXT="Закрыт на сервере (block russia — активно в 3x-ui, режим: ${API_MODE})"
+    else
+        RU_POLICY_TEXT="ВНИМАНИЕ: Не удалось автоматически применить block russia (${ROUTING_ERR})"
+    fi
 else
-    RU_POLICY_TEXT="Разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше — включите Обход РФ в клиенте)"
+    if [ "${ROUTING_APPLIED:-0}" = "1" ]; then
+        RU_POLICY_TEXT="Разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше — включите Обход РФ в клиенте)"
+    else
+        RU_POLICY_TEXT="Разрешён через VPN (предупреждение обновления маршрутизации: ${ROUTING_ERR})"
+    fi
 fi
 
 CREDENTIALS_FILE="/root/reality-forge-credentials.txt"
@@ -1073,9 +1153,17 @@ echo -e "${C_CYAN}--------------------------------------------------------------
 
 echo -e "${C_BOLD}🌐 ПОЛИТИКА ДОСТУПА К РУНЕТУ И МАРШРУТИЗАЦИЯ:${C_RESET}"
 if [ "$BLOCK_RU" -eq 1 ]; then
-    echo -e "  » На сервере: ${C_GREEN}Рунет закрыт (block russia — защита VPS от бана)${C_RESET}"
+    if [ "${ROUTING_APPLIED:-0}" = "1" ]; then
+        echo -e "  » На сервере: ${C_GREEN}Рунет закрыт (block russia — активно в Xray, режим: ${API_MODE})${C_RESET}"
+    else
+        echo -e "  » На сервере: ${C_RED}[!] Не удалось автоматически применить block russia (${ROUTING_ERR})${C_RESET}"
+        echo -e "    ${C_YELLOW}Откройте 3x-ui → Xray Настройки → Маршрутизация и проверьте правило вручную.${C_RESET}"
+    fi
 else
     echo -e "  » На сервере: ${C_YELLOW}Рунет разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше!)${C_RESET}"
+    if [ "${ROUTING_APPLIED:-0}" != "1" ]; then
+        echo -e "  » ${C_YELLOW}[!] Примечание обновления маршрутизации: ${ROUTING_ERR}${C_RESET}"
+    fi
 fi
 echo -e "  » На телефоне/ПК: включите встроенный режим ${C_GREEN}«Обход РФ / Bypass Russia»${C_RESET}"
 echo -e "    в вашем клиенте (Happ, v2rayNG, v2rayN, NekoBox, V2Box), чтобы банки,"
