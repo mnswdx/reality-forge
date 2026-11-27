@@ -198,21 +198,28 @@ if [ -z "$SERVER_IP" ]; then
 fi
 echo -e "  » Внешний IPv4: ${C_GREEN}${SERVER_IP}${C_RESET}"
 
-GEO_JSON=$(curl -s --max-time 5 "http://ip-api.com/json/${SERVER_IP}?fields=status,countryCode,country,city,as" 2>/dev/null || true)
-if echo "$GEO_JSON" | jq -e '.status == "success"' >/dev/null 2>&1; then
-    COUNTRY_CODE=$(echo "$GEO_JSON" | jq -r '.countryCode // "NL"')
-    COUNTRY_NAME=$(echo "$GEO_JSON" | jq -r '.country // "Netherlands"')
-    CITY_NAME=$(echo "$GEO_JSON" | jq -r '.city // "Unknown"')
-    AS_INFO=$(echo "$GEO_JSON" | jq -r '.as // "Hosting AS"')
+# Сначала пробуем ipinfo.io (точнее атрибутирует перепроданные подсети RIPE), затем ip-api.com как резерв
+IPINFO_JSON=$(curl -s --max-time 5 "https://ipinfo.io/${SERVER_IP}/json" 2>/dev/null || true)
+COUNTRY_CODE=$(echo "$IPINFO_JSON" | jq -r '.country // empty' 2>/dev/null || true)
+if [ -n "$COUNTRY_CODE" ]; then
+    COUNTRY_NAME="$COUNTRY_CODE"
+    CITY_NAME=$(echo "$IPINFO_JSON" | jq -r '.city // empty' 2>/dev/null || true)
+    AS_INFO=$(echo "$IPINFO_JSON" | jq -r '.org // empty' 2>/dev/null || true)
 else
-    IPINFO_JSON=$(curl -s --max-time 5 "https://ipinfo.io/${SERVER_IP}/json" 2>/dev/null || true)
-    COUNTRY_CODE=$(echo "$IPINFO_JSON" | jq -r '.country // "NL"' 2>/dev/null || echo "NL")
-    COUNTRY_NAME="${COUNTRY_CODE:-NL}"
-    CITY_NAME=$(echo "$IPINFO_JSON" | jq -r '.city // "Unknown"' 2>/dev/null || echo "Unknown")
-    AS_INFO=$(echo "$IPINFO_JSON" | jq -r '.org // "Hosting AS"' 2>/dev/null || echo "Hosting AS")
+    GEO_JSON=$(curl -s --max-time 5 "http://ip-api.com/json/${SERVER_IP}?fields=status,countryCode,country,city,as" 2>/dev/null || true)
+    if echo "$GEO_JSON" | jq -e '.status == "success"' >/dev/null 2>&1; then
+        COUNTRY_CODE=$(echo "$GEO_JSON" | jq -r '.countryCode // empty')
+        COUNTRY_NAME=$(echo "$GEO_JSON" | jq -r '.country // empty')
+        CITY_NAME=$(echo "$GEO_JSON" | jq -r '.city // empty')
+        AS_INFO=$(echo "$GEO_JSON" | jq -r '.as // empty')
+    fi
 fi
+
+COUNTRY_CODE="${COUNTRY_CODE:-NL}"
 COUNTRY_CODE="${COUNTRY_CODE^^}"
-[ -n "$COUNTRY_CODE" ] || COUNTRY_CODE="NL"
+COUNTRY_NAME="${COUNTRY_NAME:-$COUNTRY_CODE}"
+CITY_NAME="${CITY_NAME:-Unknown}"
+AS_INFO="${AS_INFO:-Hosting AS}"
 
 echo -e "  » Локация VPS: ${C_GREEN}${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})${C_RESET} [${C_DIM}${AS_INFO}${C_RESET}]"
 
@@ -375,6 +382,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.
     -listenIP "127.0.0.1" > /dev/null
 
 systemctl restart x-ui
+echo -e "  » Веб-панель 3x-ui переведена на ${C_GREEN}127.0.0.1:${PANEL_LOCAL_PORT}${C_RESET}."
 
 # 6. Генерация ключей x25519 и создание Inbound VLESS-REALITY
 echo -e "\n${C_CYAN}[6/8]${C_RESET} Генерация ключей x25519 и настройка Inbound VLESS-REALITY..."
@@ -392,14 +400,14 @@ if [ -z "${XRAY_BIN:-}" ] || [ ! -x "$XRAY_BIN" ]; then
     exit 1
 fi
 
-# Парсим как старый формат (Private key / Public key), так и новый формат Xray v25+/v26+ (PrivateKey / Password)
+# Парсим как старый формат (Private key / Public key), так и новый формат Xray v25+/v26+ (PrivateKey / Password (PublicKey))
 X25519_OUTPUT=$("$XRAY_BIN" x25519 2>&1)
 KEYS_PAIR=$(X25519_OUTPUT="$X25519_OUTPUT" python3 - << 'PYEOF'
 import os, re, sys
 
 out = os.environ.get("X25519_OUTPUT", "")
-priv = re.search(r'Private(?:\s*key)?:\s*(\S+)', out, re.I)
-pub = re.search(r'(?:Public(?:\s*key)?|Password):\s*(\S+)', out, re.I)
+priv = re.search(r'^\s*Private(?:\s*key)?[^:]*:\s*(\S+)', out, re.I | re.M)
+pub = re.search(r'^\s*(?:Public(?:\s*key)?|Password)[^:]*:\s*(\S+)', out, re.I | re.M)
 
 if not priv or not pub:
     sys.exit(1)
