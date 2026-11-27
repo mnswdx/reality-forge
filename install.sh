@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.1.0) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Reality Forge (v1.2.0) — Автоматический установщик VLESS-REALITY + 3x-ui
 # Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
@@ -20,6 +20,8 @@ C_DIM="\033[2m"
 # Параметры запуска по умолчанию
 NON_INTERACTIVE=0
 CLI_DONOR=""
+CLI_INBOUND=""
+CLI_CLIENT=""
 CLIENT_FP="chrome"
 
 usage() {
@@ -28,6 +30,8 @@ usage() {
 
 Параметры:
   --donor <домен>       Задать маскировочный SNI-донор вручную
+  --inbound <название>  Название входящего подключения (Remark) в 3x-ui
+  --client <имя>        Имя первого клиента в 3x-ui
   --fp <отпечаток>      uTLS-отпечаток клиента (chrome, firefox, safari, ios, randomized). По умолчанию: chrome
   -y, --non-interactive Автоматический режим без интерактивных вопросов
   -h, --help            Показать эту справку
@@ -39,6 +43,16 @@ while [ $# -gt 0 ]; do
         --donor)
             [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --donor нужно указать домен.${C_RESET}"; exit 1; }
             CLI_DONOR="$2"
+            shift 2
+            ;;
+        --inbound|--name)
+            [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага $1 нужно указать название.${C_RESET}"; exit 1; }
+            CLI_INBOUND="$2"
+            shift 2
+            ;;
+        --client)
+            [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --client нужно указать имя.${C_RESET}"; exit 1; }
+            CLI_CLIENT="$2"
             shift 2
             ;;
         --fp)
@@ -97,6 +111,13 @@ prompt_tty() {
     fi
 }
 
+# Очистка имени входящего / клиента от пробелов и небезопасных символов
+sanitize_name() {
+    echo "$1" \
+        | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/-/g' \
+        | tr -cd 'A-Za-z0-9._@-'
+}
+
 # Очистка домена от схемы, пути, порта и лишних пробелов
 sanitize_domain() {
     echo "$1" \
@@ -150,7 +171,7 @@ cat << "EOF"
                           |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.1.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.2.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
 echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
@@ -158,7 +179,7 @@ echo -e "${C_CYAN}--------------------------------------------------------------
 # Памятка по выбору SNI для REALITY
 # ==============================================================================
 echo -e "${C_YELLOW}┌──────────────────────────────────────────────────────────────────────────────┐${C_RESET}"
-echo -e "${C_YELLOW}│  ⚠️  КАК ПРАВИЛЬНО ВЫБИРАТЬ ДОНОРА SNI ДЛЯ VLESS-REALITY                      │${C_RESET}"
+echo -e "${C_YELLOW}│  [!] КАК ПРАВИЛЬНО ВЫБИРАТЬ ДОНОРА SNI ДЛЯ VLESS-REALITY                     │${C_RESET}"
 echo -e "${C_YELLOW}└──────────────────────────────────────────────────────────────────────────────┘${C_RESET}"
 echo -e "${C_WHITE}1. Донор должен поддерживать TLS 1.3, ALPN h2, X25519 и отдавать ответ без 301.${C_RESET}"
 echo -e "${C_WHITE}2. Желательно совпадение региона/ASN с вашим VPS (минимум аномалий при пробинге).${C_RESET}"
@@ -221,7 +242,12 @@ COUNTRY_NAME="${COUNTRY_NAME:-$COUNTRY_CODE}"
 CITY_NAME="${CITY_NAME:-Unknown}"
 AS_INFO="${AS_INFO:-Hosting AS}"
 
-echo -e "  » Локация VPS: ${C_GREEN}${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})${C_RESET} [${C_DIM}${AS_INFO}${C_RESET}]"
+if [ "$COUNTRY_NAME" = "$COUNTRY_CODE" ]; then
+    LOC_LABEL="${CITY_NAME}, ${COUNTRY_CODE}"
+else
+    LOC_LABEL="${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})"
+fi
+echo -e "  » Локация VPS: ${C_GREEN}${LOC_LABEL}${C_RESET} [${C_DIM}${AS_INFO}${C_RESET}]"
 
 # 3. Живой подбор и проверка донора SNI
 echo -e "\n${C_CYAN}[3/8]${C_RESET} Подбор и проверка SNI-донора на TLS 1.3 + ALPN h2 + X25519..."
@@ -311,6 +337,32 @@ else
 fi
 
 echo -e "  » Выбранный донор SNI: ${C_GREEN}${SELECTED_DONOR}${C_RESET}"
+
+# Выбор названия входящего подключения (Remark) и имени первого клиента
+DEFAULT_INBOUND_REMARK="Reality-Forge-${COUNTRY_CODE}"
+DEFAULT_CLIENT_NAME="forge_user"
+
+if [ -n "$CLI_INBOUND" ]; then
+    INBOUND_REMARK=$(sanitize_name "$CLI_INBOUND")
+elif [ "$NON_INTERACTIVE" -eq 1 ]; then
+    INBOUND_REMARK="$DEFAULT_INBOUND_REMARK"
+else
+    prompt_tty RAW_INBOUND "Название входящего (латиница/цифры, Remark) [${DEFAULT_INBOUND_REMARK}]: " "$DEFAULT_INBOUND_REMARK"
+    INBOUND_REMARK=$(sanitize_name "$RAW_INBOUND")
+fi
+INBOUND_REMARK="${INBOUND_REMARK:-$DEFAULT_INBOUND_REMARK}"
+
+if [ -n "$CLI_CLIENT" ]; then
+    CLIENT_NAME=$(sanitize_name "$CLI_CLIENT")
+elif [ "$NON_INTERACTIVE" -eq 1 ]; then
+    CLIENT_NAME="$DEFAULT_CLIENT_NAME"
+else
+    prompt_tty RAW_CLIENT "Имя первого клиента (латиница/цифры) [${DEFAULT_CLIENT_NAME}]: " "$DEFAULT_CLIENT_NAME"
+    CLIENT_NAME=$(sanitize_name "$RAW_CLIENT")
+fi
+CLIENT_NAME="${CLIENT_NAME:-$DEFAULT_CLIENT_NAME}"
+
+echo -e "  » Входящее: ${C_GREEN}${INBOUND_REMARK}${C_RESET} | Клиент: ${C_GREEN}${CLIENT_NAME}${C_RESET}"
 
 # 4. Создание Swap 1G (для защиты 512MB-1GB VPS от OOM) и включение TCP BBR
 echo -e "\n${C_CYAN}[4/8]${C_RESET} Настройка Swap и включение алгоритма TCP BBR..."
@@ -456,6 +508,8 @@ export RF_PRIV="$PRIVATE_KEY"
 export RF_PUB="$PUBLIC_KEY"
 export RF_SID="$SHORT_ID"
 export RF_FP="$CLIENT_FP"
+export RF_REMARK="$INBOUND_REMARK"
+export RF_CLIENT="$CLIENT_NAME"
 
 API_RESULT=$(python3 - << 'PYEOF'
 import http.cookiejar
@@ -480,7 +534,7 @@ inbound_settings = {
         {
             "id": os.environ["RF_UUID"],
             "flow": "xtls-rprx-vision",
-            "email": "forge_user@reality.local",
+            "email": os.environ["RF_CLIENT"],
             "limitIp": 0,
             "totalGB": 0,
             "expiryTime": 0,
@@ -532,7 +586,7 @@ payload = {
     "up": 0,
     "down": 0,
     "total": 0,
-    "remark": "Reality-Forge-Vision",
+    "remark": os.environ["RF_REMARK"],
     "enable": True,
     "expiryTime": 0,
     "listen": "",
@@ -639,7 +693,7 @@ inbound_settings = {
         {
             "id": os.environ["RF_UUID"],
             "flow": "xtls-rprx-vision",
-            "email": "forge_user@reality.local",
+            "email": os.environ["RF_CLIENT"],
             "limitIp": 0,
             "totalGB": 0,
             "expiryTime": 0,
@@ -687,6 +741,9 @@ sniffing_settings = {
     "routeOnly": False,
 }
 
+remark = os.environ["RF_REMARK"]
+client_email = os.environ["RF_CLIENT"]
+
 cur.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1")
 u_row = cur.fetchone()
 admin_id = u_row[0] if u_row else 1
@@ -700,10 +757,10 @@ if row:
         """
         UPDATE inbounds
         SET user_id = ?, protocol = 'vless', settings = ?, stream_settings = ?, sniffing = ?,
-            remark = 'Reality-Forge-Vision', enable = 1
+            remark = ?, enable = 1
         WHERE id = ?
         """,
-        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings), inbound_id),
+        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings), remark, inbound_id),
     )
 else:
     cur.execute(
@@ -711,25 +768,26 @@ else:
         INSERT INTO inbounds (
             user_id, up, down, total, remark, enable, port, protocol,
             settings, stream_settings, tag, sniffing
-        ) VALUES (?, 0, 0, 0, 'Reality-Forge-Vision', 1, 443, 'vless', ?, ?, 'inbound-443', ?)
+        ) VALUES (?, 0, 0, 0, ?, 1, 443, 'vless', ?, ?, 'inbound-443', ?)
         """,
-        (admin_id, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)),
+        (admin_id, remark, json.dumps(inbound_settings), json.dumps(stream_settings), json.dumps(sniffing_settings)),
     )
     inbound_id = cur.lastrowid
 
 # Синхронизируем client_traffics для корректного учёта статистики клиента
 cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='client_traffics'")
 if cur.fetchone():
-    cur.execute("SELECT id FROM client_traffics WHERE email = ?", ("forge_user@reality.local",))
+    cur.execute("DELETE FROM client_traffics WHERE inbound_id = ? AND email != ?", (inbound_id, client_email))
+    cur.execute("SELECT id FROM client_traffics WHERE email = ?", (client_email,))
     if cur.fetchone():
-        cur.execute("UPDATE client_traffics SET inbound_id = ?, enable = 1 WHERE email = ?", (inbound_id, "forge_user@reality.local"))
+        cur.execute("UPDATE client_traffics SET inbound_id = ?, enable = 1 WHERE email = ?", (inbound_id, client_email))
     else:
         cur.execute(
             """
             INSERT INTO client_traffics (inbound_id, enable, email, up, down, expiry_time, total, reset)
-            VALUES (?, 1, 'forge_user@reality.local', 0, 0, 0, 0, 0)
+            VALUES (?, 1, ?, 0, 0, 0, 0, 0)
             """,
-            (inbound_id,),
+            (inbound_id, client_email),
         )
 
 conn.commit()
@@ -777,7 +835,7 @@ echo -e "    - ${C_GREEN}Порт веб-панели (${PANEL_LOCAL_PORT}) за
 # 8. Генерация клиентской ссылки, QR-кода и сохранение реквизитов
 echo -e "\n${C_CYAN}[8/8]${C_RESET} Генерация клиентской ссылки и QR-кода..."
 
-REMARK="Reality-Forge-${COUNTRY_CODE}"
+REMARK="${INBOUND_REMARK}-${CLIENT_NAME}"
 VLESS_LINK="vless://${CLIENT_UUID}@${SERVER_IP}:443?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${CLIENT_FP}&sni=${SELECTED_DONOR}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK}"
 
 # Ссылка умной маршрутизации SplitStream Turbo RU (Happ, прямые ссылки без сторонних прокси)
@@ -791,7 +849,9 @@ cat > "$CREDENTIALS_FILE" << EOF
 ================================================================================
 Дата создания: $(date -u)
 IP сервера: ${SERVER_IP}
-Локация: ${CITY_NAME}, ${COUNTRY_NAME} (${COUNTRY_CODE})
+Локация: ${LOC_LABEL}
+Входящее (Remark): ${INBOUND_REMARK}
+Клиент: ${CLIENT_NAME}
 Маскировочный донор REALITY: ${SELECTED_DONOR}
 uTLS Fingerprint: ${CLIENT_FP}
 
@@ -846,13 +906,13 @@ echo -e "${C_RESET}"
 echo -e "${C_BOLD}Установка успешно завершена! Ваш узел VLESS-REALITY полностью готов к работе.${C_RESET}\n"
 
 echo -e "${C_YELLOW}╔══════════════════════════════════════════════════════════════════════════════╗${C_RESET}"
-echo -e "${C_YELLOW}║ 🔑 ВАША ГОТОВАЯ ССЫЛКА ПОДКЛЮЧЕНИЯ VLESS-REALITY                             ║${C_RESET}"
+echo -e "${C_YELLOW}║ [KEY] ВАША ГОТОВАЯ ССЫЛКА ПОДКЛЮЧЕНИЯ VLESS-REALITY                          ║${C_RESET}"
 echo -e "${C_YELLOW}╚══════════════════════════════════════════════════════════════════════════════╝${C_RESET}"
 echo -e "${C_CYAN}${VLESS_LINK}${C_RESET}\n"
 
-# Вывод ASCII QR-кода
+# Вывод компактного UTF8 QR-кода
 echo -e "${C_BOLD}Сканируйте QR-код через Happ / V2Box / v2rayN прямо с экрана:${C_RESET}"
-qrencode -t ANSI256 "${VLESS_LINK}" || true
+qrencode -t UTF8 "${VLESS_LINK}" || true
 echo ""
 
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}"

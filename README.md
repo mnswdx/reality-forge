@@ -1,7 +1,7 @@
 # ⚡ Reality Forge
 
-> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.1.0).**  
-> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), Swap + TCP BBR и изоляцией админки за SSH-туннелем.
+> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.2.0).**  
+> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), кастомизацией имён, Swap + TCP BBR и изоляцией админки за SSH-туннелем.
 
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
 [![Protocol](https://img.shields.io/badge/Protocol-VLESS--REALITY-success.svg)](https://github.com/XTLS/Xray-core)
@@ -25,10 +25,12 @@ curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh
 Для автоматизации или кастомизации скрипт поддерживает параметры:
 
 ```bash
-bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh) --donor tweakers.net --fp firefox --non-interactive
+bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh) --donor tweakers.net --inbound my-nl --client egorka --fp firefox --non-interactive
 ```
 
 - `--donor <домен>` — задать маскировочный SNI вручную;
+- `--inbound <название>` (или `--name`) — задать название входящего подключения (Remark) в `3x-ui`;
+- `--client <имя>` — задать имя первого клиента в `3x-ui`;
 - `--fp <отпечаток>` — выбрать клиентский uTLS fingerprint (`chrome`, `firefox`, `safari`, `ios`, `randomized`);
 - `-y, --non-interactive` — полностью автоматический режим без вопросов.
 
@@ -57,7 +59,7 @@ bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/ins
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### ✅ Как делает Reality Forge (v1.1.0):
+### ✅ Как делает Reality Forge (v1.2.0):
 1. Определяет страну и ASN вашего VPS и прогоняет пул проверенных доноров региона через **живой тест** (`TLSv1.3` + `ALPN h2` + `X25519` + валидный сертификат + отсутствие `301/302` редиректов).
 2. Позволяет задать свой домен с автоматической очисткой и проверкой параметров перед записью в конфиг.
 3. После установки напоминает проверить доступность выбранного домена с вашего домашнего ПК:
