@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.2.0) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Reality Forge (v1.3.0) — Автоматический установщик VLESS-REALITY + 3x-ui
 # Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
@@ -23,6 +23,8 @@ CLI_DONOR=""
 CLI_INBOUND=""
 CLI_CLIENT=""
 CLIENT_FP="chrome"
+BLOCK_RU=1
+CLI_RU_POLICY=""
 
 usage() {
     cat << 'EOF'
@@ -33,6 +35,8 @@ usage() {
   --inbound <название>  Название входящего подключения (Remark) в 3x-ui
   --client <имя>        Имя первого клиента в 3x-ui
   --fp <отпечаток>      uTLS-отпечаток клиента (chrome, firefox, safari, ios, randomized). По умолчанию: chrome
+  --block-ru            Закрыть доступ к Рунету через VPN на сервере (по умолчанию, защищает VPS)
+  --allow-ru            Разрешить доступ к Рунету через VPN (выше риск бана VPS, для своей маршрутизации)
   -y, --non-interactive Автоматический режим без интерактивных вопросов
   -h, --help            Показать эту справку
 EOF
@@ -59,6 +63,16 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo -e "${C_RED}[!] Для флага --fp нужно указать значение.${C_RESET}"; exit 1; }
             CLIENT_FP="$2"
             shift 2
+            ;;
+        --block-ru)
+            BLOCK_RU=1
+            CLI_RU_POLICY="block"
+            shift
+            ;;
+        --allow-ru)
+            BLOCK_RU=0
+            CLI_RU_POLICY="allow"
+            shift
             ;;
         -y|--non-interactive)
             NON_INTERACTIVE=1
@@ -171,7 +185,7 @@ cat << "EOF"
                           |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.2.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.3.0 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
 echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
@@ -363,6 +377,29 @@ fi
 CLIENT_NAME="${CLIENT_NAME:-$DEFAULT_CLIENT_NAME}"
 
 echo -e "  » Входящее: ${C_GREEN}${INBOUND_REMARK}${C_RESET} | Клиент: ${C_GREEN}${CLIENT_NAME}${C_RESET}"
+
+# Выбор политики доступа к Рунету через VPN
+if [ -z "$CLI_RU_POLICY" ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+    echo -e "\n${C_YELLOW}Политика доступа к российским сайтам (Рунету) через этот VPN:${C_RESET}"
+    echo -e "  ${C_GREEN}[1]${C_RESET} Закрыть Рунет на сервере (${C_GREEN}block russia${C_RESET} — Рекомендуется)"
+    echo -e "      Сервер блокирует ${C_DIM}*.ru / *.su / *.рф / geoip:ru${C_RESET} внутри туннеля."
+    echo -e "      Безопаснее для VPS; российские сайты работают с домашней сети при «Обходе РФ» в приложении."
+    echo -e "  ${C_YELLOW}[2]${C_RESET} Разрешить Рунет через VPN (полный туннель / своя маршрутизация)"
+    echo -e "      ${C_RED}[!] ВНИМАНИЕ: При пропуске российского трафика через зарубежный VPS риск блокировки сервера ВЫШЕ.${C_RESET}"
+    prompt_tty RU_POLICY_CHOICE "Ваш выбор [1]: " "1"
+    if [ "$RU_POLICY_CHOICE" = "2" ]; then
+        BLOCK_RU=0
+    else
+        BLOCK_RU=1
+    fi
+fi
+
+export RF_BLOCK_RU="${BLOCK_RU}"
+if [ "$BLOCK_RU" -eq 1 ]; then
+    echo -e "  » Политика Рунета: ${C_GREEN}Закрыт на сервере (block russia — защита VPS)${C_RESET}"
+else
+    echo -e "  » Политика Рунета: ${C_YELLOW}Разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше!)${C_RESET}"
+fi
 
 # 4. Создание Swap 1G (для защиты 512MB-1GB VPS от OOM) и включение TCP BBR
 echo -e "\n${C_CYAN}[4/8]${C_RESET} Настройка Swap и включение алгоритма TCP BBR..."
@@ -606,7 +643,96 @@ def call_api(opener, method, path, body=None, headers=None):
     with opener.open(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+def call_form_api(opener, path, form_fields, headers=None):
+    import urllib.parse as _up
+    req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        for k, v in headers.items():
+            if k.lower() != "content-type":
+                req_headers[k] = v
+    data = _up.urlencode(form_fields).encode("utf-8")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method="POST")
+    with opener.open(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def build_updated_xray_template(raw_setting, block_ru):
+    # Поддержка строки и словаря для унифицированного обновления шаблона Xray
+    tpl = json.loads(raw_setting) if isinstance(raw_setting, str) else json.loads(json.dumps(raw_setting))
+    outbounds = tpl.get("outbounds")
+    if isinstance(outbounds, list) and not any(
+        isinstance(o, dict) and o.get("tag") == "blocked" for o in outbounds
+    ):
+        outbounds.append({"tag": "blocked", "protocol": "blackhole", "settings": {}})
+    routing = tpl.setdefault("routing", {})
+    rules = routing.get("rules")
+    if not isinstance(rules, list):
+        rules = []
+
+    cleaned_rules = []
+    for r in rules:
+        if not isinstance(r, dict):
+            cleaned_rules.append(r)
+            continue
+        is_old_ru = (
+            r.get("ruleTag") == "block russia"
+            or (r.get("outboundTag") == "blocked" and "geoip:ru" in (r.get("ip") or []))
+        )
+        if not is_old_ru:
+            cleaned_rules.append(r)
+
+    if not any(
+        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "geoip:private" in (r.get("ip") or [])
+        for r in cleaned_rules
+    ):
+        cleaned_rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"})
+
+    if not any(
+        isinstance(r, dict) and r.get("outboundTag") == "blocked" and "bittorrent" in (r.get("protocol") or [])
+        for r in cleaned_rules
+    ):
+        cleaned_rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"})
+
+    if block_ru:
+        ru_rule = {
+            "type": "field",
+            "ip": ["geoip:ru"],
+            "domain": ["domain:ru", "domain:su", "domain:xn--p1ai"],
+            "outboundTag": "blocked",
+            "ruleTag": "block russia",
+        }
+        insert_idx = 0
+        for idx, r in enumerate(cleaned_rules):
+            if isinstance(r, dict) and "api" in (r.get("inboundTag") or []):
+                insert_idx = idx + 1
+                break
+        cleaned_rules.insert(insert_idx, ru_rule)
+
+    routing["rules"] = cleaned_rules
+    return json.dumps(tpl, ensure_ascii=False, indent=2)
+
+def apply_routing_via_opener(opener, extra_headers=None):
+    import os as _os
+    block_ru = _os.environ.get("RF_BLOCK_RU", "1") == "1"
+    xray_res = call_api(opener, "POST", "/panel/api/xray/", {}, headers=extra_headers)
+    if not xray_res.get("success"):
+        return False
+    obj = xray_res.get("obj") or {}
+    raw_setting = obj.get("xraySetting") or ""
+    outbound_test_url = obj.get("outboundTestUrl") or ""
+    if not raw_setting or raw_setting == "null":
+        def_res = call_api(opener, "GET", "/panel/api/xray/getDefaultJsonConfig", headers=extra_headers)
+        if not def_res.get("success") or not def_res.get("obj"):
+            return False
+        raw_setting = def_res.get("obj")
+    updated_json = build_updated_xray_template(raw_setting, block_ru)
+    form_fields = {"xraySetting": updated_json}
+    if outbound_test_url:
+        form_fields["outboundTestUrl"] = outbound_test_url
+    upd_res = call_form_api(opener, "/panel/api/xray/update", form_fields, headers=extra_headers)
+    return bool(upd_res.get("success"))
+
 def apply_via_opener(opener, extra_headers=None):
+    import sys as _sys
     list_res = call_api(opener, "GET", "/panel/api/inbounds/list", headers=extra_headers)
     if not list_res.get("success"):
         return False
@@ -619,7 +745,14 @@ def apply_via_opener(opener, extra_headers=None):
         res = call_api(opener, "POST", f"/panel/api/inbounds/update/{existing_id}", payload, headers=extra_headers)
     else:
         res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
-    return bool(res.get("success"))
+    if not res.get("success"):
+        return False
+    try:
+        if not apply_routing_via_opener(opener, extra_headers):
+            print("[!] Не удалось обновить правила маршрутизации 3x-ui через API.", file=_sys.stderr)
+    except Exception as _err:
+        print(f"[!] Ошибка применения правил маршрутизации 3x-ui: {_err}", file=_sys.stderr)
+    return True
 
 # 1. Пробуем Bearer API Token
 if token:
@@ -838,9 +971,15 @@ echo -e "\n${C_CYAN}[8/8]${C_RESET} Генерация клиентской сс
 REMARK="${INBOUND_REMARK}-${CLIENT_NAME}"
 VLESS_LINK="vless://${CLIENT_UUID}@${SERVER_IP}:443?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=${CLIENT_FP}&sni=${SELECTED_DONOR}&sid=${SHORT_ID}&spx=%2F&flow=xtls-rprx-vision#${REMARK}"
 
-# Ссылка умной маршрутизации SplitStream Turbo RU (Happ, прямые ссылки без сторонних прокси)
-ROUTING_BASE64="eyJHZW9zaXRlVXJsIjoiaHR0cHM6XC9cL2dpdGh1Yi5jb21cL2tlcGxlcjEwM2JcL2dlby1mb3ItcnUtb25seVwvcmVsZWFzZXNcL2Rvd25sb2FkXC9sYXRlc3RcL2dlb3NpdGUuZGF0IiwiRGlyZWN0SXAiOlsiMTAuMC4wLjBcLzgiLCIxMDAuNjQuMC4wXC8xMCIsIjE3Mi4xNi4wLjBcLzEyIiwiMTkyLjE2OC4wLjBcLzE2IiwiMTY5LjI1NC4wLjBcLzE2IiwiMjI0LjAuMC4wXC80IiwiMjU1LjI1NS4yNTUuMjU1IiwiZ2VvaXA6Z2VvaXAtcnUtZG9tZXN0aWMiLCJnZW9pcDpwcml2YXRlIl0sIkRvbWVzdGljRE5TSXAiOiIxLjAuMC4xIiwiRmFrZURucyI6dHJ1ZSwiUm91dGVPcmRlciI6ImJsb2NrLWRpcmVjdC1wcm94eSIsIkRvbWFpblN0cmF0ZWd5IjoiSVBJZk5vbk1hdGNoIiwiTGFzdFVwZGF0ZWQiOjE3NzUyMTYzMzIsIkJsb2NrU2l0ZXMiOltdLCJVc2VDaHVua0ZpbGVzIjp0cnVlLCJQcm94eUlwIjpbXSwiR2VvaXBVcmwiOiJodHRwczpcL1wvZ2l0aHViLmNvbVwva2VwbGVyMTAzYlwvZ2VvLWZvci1ydS1vbmx5XC9yZWxlYXNlc1wvZG93bmxvYWRcL2xhdGVzdFwvZ2VvaXAuZGF0IiwiUmVtb3RlRE5TSXAiOiIxLjEuMS4xIiwiR2xvYmFsUHJveHkiOnRydWUsIkJsb2NrSXAiOltdLCJOYW1lIjoiU3BsaXRTdHJlYW0gVHVyYm8gUlUiLCJSZW1vdGVETlNUeXBlIjoiRG9VIiwiUmVtb3RlRE5TRG9tYWluIjoiaHR0cHM6XC9cL2Nsb3VkZmxhcmUtZG5zLmNvbVwvZG5zLXF1ZXJ5IiwiUHJveHlTaXRlcyI6W10sIkRuc0hvc3RzIjp7ImNsb3VkZmxhcmUtZG5zLmNvbSI6IjEuMS4xLjEiLCJkbnMuZ29vZ2xlIjoiOC44LjguOCJ9LCJEb21lc3RpY0ROU1R5cGUiOiJEb1UiLCJEaXJlY3RTaXRlcyI6WyJnZW9zaXRlOnZrIiwiZ2Vvc2l0ZTpraW5vcG9pc2siLCJnZW9zaXRlOmF2aWFzYWxlcyIsImdlb3NpdGU6ZHJ3ZWIiLCJnZW9zaXRlOndpbGRiZXJyaWVzIiwiZ2Vvc2l0ZTpydXR1YmUiLCJnZW9zaXRlOm96b24iLCJnZW9zaXRlOndpbmsiLCJnZW9zaXRlOjJnaXMiLCJnZW9zaXRlOmthc3BlcnNreSIsImdlb3NpdGU6b2siLCJnZW9zaXRlOnlhbmRleCIsImdlb3NpdGU6b2trbyIsImdlb3NpdGU6YXZpdG8iLCJnZW9zaXRlOm1vc21ldHJvIiwiZ2Vvc2l0ZTpkemVuIiwiZ2Vvc2l0ZTptYWlscnUiLCJnZW9zaXRlOm1haWxydS1ncm91cCIsImdlb3NpdGU6Y2F0ZWdvcnktdHJhdmVsLXJ1IiwiZ2Vvc2l0ZTp4NSIsImdlb3NpdGU6Y2F0ZWdvcnktZ292LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1lbnRlcnRhaW5tZW50LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1yZXRhaWwtcnUiLCJnZW9zaXRlOmNhdGVnb3J5LW1lZGljaW5lLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1tZWRpYS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktZWNvbW1lcmNlLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktYmFuay1ydSJdLCJEb21lc3RpY0ROU0RvbWFpbiI6Imh0dHBzOlwvXC9kbnMuZ29vZ2xlXC9kbnMtcXVlcnkifQ=="
+# Автономный пресет маршрутизации для Happ (без внешних загрузок и FakeDNS)
+ROUTING_BASE64="eyJOYW1lIjoiUlUgRGlyZWN0IChSZWFsaXR5IEZvcmdlKSIsIkRpcmVjdElwIjpbIjEwLjAuMC4wLzgiLCIxMDAuNjQuMC4wLzEwIiwiMTI3LjAuMC4wLzgiLCIxNjkuMjU0LjAuMC8xNiIsIjE3Mi4xNi4wLjAvMTIiLCIxOTIuMTY4LjAuMC8xNiIsIjIyNC4wLjAuMC80IiwiMjU1LjI1NS4yNTUuMjU1IiwiZ2VvaXA6cHJpdmF0ZSIsImdlb2lwOnJ1Il0sIkRpcmVjdFNpdGVzIjpbImRvbWFpbjpydSIsImRvbWFpbjpzdSIsImRvbWFpbjp4bi0tcDFhaSIsImRvbWFpbjp2ay5jb20iLCJkb21haW46eWFuZGV4LmNvbSJdLCJQcm94eVNpdGVzIjpbXSwiUHJveHlJcCI6W10sIkJsb2NrU2l0ZXMiOltdLCJCbG9ja0lwIjpbXSwiR2xvYmFsUHJveHkiOnRydWUsIlJvdXRlT3JkZXIiOiJibG9jay1kaXJlY3QtcHJveHkiLCJEb21haW5TdHJhdGVneSI6IklQSWZOb25NYXRjaCIsIkZha2VEbnMiOmZhbHNlLCJEb21lc3RpY0ROU0lwIjoiNzcuODguOC44IiwiRG9tZXN0aWNETlNUeXBlIjoiRG9VIiwiUmVtb3RlRE5TSXAiOiIxLjEuMS4xIiwiUmVtb3RlRE5TVHlwZSI6IkRvVSJ9"
 HAPP_ROUTING_LINK="happ://routing/add/${ROUTING_BASE64}"
+
+if [ "$BLOCK_RU" -eq 1 ]; then
+    RU_POLICY_TEXT="Закрыт на сервере (block russia — рекомендуется для защиты VPS)"
+else
+    RU_POLICY_TEXT="Разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше — включите Обход РФ в клиенте)"
+fi
 
 CREDENTIALS_FILE="/root/reality-forge-credentials.txt"
 cat > "$CREDENTIALS_FILE" << EOF
@@ -854,6 +993,7 @@ IP сервера: ${SERVER_IP}
 Клиент: ${CLIENT_NAME}
 Маскировочный донор REALITY: ${SELECTED_DONOR}
 uTLS Fingerprint: ${CLIENT_FP}
+Политика Рунета: ${RU_POLICY_TEXT}
 
 --------------------------------------------------------------------------------
 1. ДОСТУП К ВЕБ-ПАНЕЛИ 3X-UI (ТОЛЬКО ЧЕРЕЗ SSH-ТУННЕЛЬ)
@@ -883,9 +1023,13 @@ Flow: xtls-rprx-vision
 ${VLESS_LINK}
 
 --------------------------------------------------------------------------------
-3. УМНАЯ МАРШРУТИЗАЦИЯ SPLITSTREAM TURBO (ДЛЯ HAPP)
+3. ПРОСТАЯ МАРШРУТИЗАЦИЯ ДЛЯ РФ (ОБХОД РФ В 2 КЛИКА)
 --------------------------------------------------------------------------------
-Ссылка импорта в Happ:
+В настройках вашего VPN-клиента (Happ, v2rayNG, v2rayN, NekoBox, V2Box, Streisand,
+Hiddify) включите встроенный режим «Обход РФ» / «Bypass Russia», чтобы российские
+банки, Госуслуги, Ozon, WB и Яндекс работали напрямую с домашнего интернета.
+
+Опциональный автономный пресет маршрутизации для Happ (без внешних загрузок):
 ${HAPP_ROUTING_LINK}
 ================================================================================
 EOF
@@ -927,10 +1071,17 @@ echo -e "  ${C_YELLOW}ssh -N -L ${PANEL_LOCAL_PORT}:127.0.0.1:${PANEL_LOCAL_PORT
 echo -e "Затем откройте в браузере: ${C_CYAN}http://127.0.0.1:${PANEL_LOCAL_PORT}${PANEL_SECRET_PATH}${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}"
 
-echo -e "${C_BOLD}⚡ УМНАЯ МАРШРУТИЗАЦИЯ SPLITSTREAM TURBO ДЛЯ HAPP:${C_RESET}"
-echo -e "  » Ссылка для Happ: ${C_DIM}${HAPP_ROUTING_LINK}${C_RESET}"
-echo -e "  » Банки РФ, Госуслуги, Ozon, WB, Яндекс пойдут напрямую без потерь скорости."
-echo -e "  » Зарубежные сервисы и заблокированные сайты пойдут через REALITY."
+echo -e "${C_BOLD}🌐 ПОЛИТИКА ДОСТУПА К РУНЕТУ И МАРШРУТИЗАЦИЯ:${C_RESET}"
+if [ "$BLOCK_RU" -eq 1 ]; then
+    echo -e "  » На сервере: ${C_GREEN}Рунет закрыт (block russia — защита VPS от бана)${C_RESET}"
+else
+    echo -e "  » На сервере: ${C_YELLOW}Рунет разрешён через VPN (ВНИМАНИЕ: риск бана VPS выше!)${C_RESET}"
+fi
+echo -e "  » На телефоне/ПК: включите встроенный режим ${C_GREEN}«Обход РФ / Bypass Russia»${C_RESET}"
+echo -e "    в вашем клиенте (Happ, v2rayNG, v2rayN, NekoBox, V2Box), чтобы банки,"
+echo -e "    Госуслуги, Ozon и WB открывались напрямую без потерь скорости."
+echo -e "  » Готовый офлайн-пресет для Happ (без внешних загрузок):"
+echo -e "    ${C_DIM}${HAPP_ROUTING_LINK}${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}"
 
 echo -e "Совет: проверьте на домашнем ПК без VPN, что донор открывается: ${C_DIM}curl -sI https://${SELECTED_DONOR}${C_RESET}"

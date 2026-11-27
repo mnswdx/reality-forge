@@ -1,7 +1,7 @@
 # ⚡ Reality Forge
 
-> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.2.0).**  
-> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), кастомизацией имён, Swap + TCP BBR и изоляцией админки за SSH-туннелем.
+> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.3.0).**  
+> Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), выбором политики доступа к Рунету (`block russia`), кастомизацией имён, Swap + TCP BBR и изоляцией админки за SSH-туннелем.
 
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)
 [![Protocol](https://img.shields.io/badge/Protocol-VLESS--REALITY-success.svg)](https://github.com/XTLS/Xray-core)
@@ -25,13 +25,15 @@ curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh
 Для автоматизации или кастомизации скрипт поддерживает параметры:
 
 ```bash
-bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh) --donor tweakers.net --inbound my-nl --client egorka --fp firefox --non-interactive
+bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/install.sh) --donor tweakers.net --inbound my-nl --client egorka --fp firefox --block-ru --non-interactive
 ```
 
 - `--donor <домен>` — задать маскировочный SNI вручную;
 - `--inbound <название>` (или `--name`) — задать название входящего подключения (Remark) в `3x-ui`;
 - `--client <имя>` — задать имя первого клиента в `3x-ui`;
 - `--fp <отпечаток>` — выбрать клиентский uTLS fingerprint (`chrome`, `firefox`, `safari`, `ios`, `randomized`);
+- `--block-ru` — закрыть трафик к Рунету (`geoip:ru`, `*.ru`, `*.su`, `*.рф`) прямо на сервере (`block russia`, режим по умолчанию — защищает VPS);
+- `--allow-ru` — пропустить Рунет через сервер для клиентской раздельной маршрутизации (**внимание: риск блокировки/бана сервера выше!**);
 - `-y, --non-interactive` — полностью автоматический режим без вопросов.
 
 ---
@@ -118,12 +120,19 @@ bash <(curl -sSL https://raw.githubusercontent.com/mnswdx/reality-forge/main/ins
 
 ---
 
-## ⚡ Раздельный туннель: SplitStream Turbo (Happ)
+## ⚡ Простая маршрутизация для РФ (в 2 клика)
 
-Чтобы российские сервисы (банки, Госуслуги, Ozon, WB, Яндекс) открывались напрямую на максимальной скорости домашнего провайдера, а зарубежные ресурсы шли через REALITY, импортируйте профиль маршрутизации в клиент Happ:
+Для большинства пользователей не нужны сложные конфиги или загрузка внешних `.dat`-баз с GitHub:
+
+1. **На сервере (выбирается при установке):**
+   - **Закрыть Рунет (`block russia`, по умолчанию)** — сервер сам блокирует доступ к `*.ru`, `*.su`, `*.рф` и `geoip:ru` через туннель. Это страхует сервер, если клиент забыл включить обход РФ.
+   - **Разрешить Рунет (`--allow-ru`)** — сервер пропускает российский трафик. **Внимание:** при прогоне трафика к российским сервисам через зарубежный VPS риск блокировки или деградации IP сервера выше.
+2. **На вашем устройстве:**
+   - **В любом клиенте** (**Happ**, **v2rayNG**, **v2rayN**, **NekoBox**, **V2Box**, **Streisand**, **Hiddify**) просто включите в настройках маршрутизации встроенный режим **«Обход РФ» / «Bypass Russia»** — российские банки, Госуслуги, Ozon, WB и Яндекс сразу пойдут напрямую с домашнего интернета без потери скорости.
+   - **Опционально для Happ (автономный пресет без внешних ссылок):** если хочется импортировать правило одним копированием без скачивания `.dat`-файлов с GitHub и без `FakeDNS`, используйте эту ссылку в Happ:
 
 ```text
-happ://routing/add/eyJHZW9zaXRlVXJsIjoiaHR0cHM6XC9cL2dpdGh1Yi5jb21cL2tlcGxlcjEwM2JcL2dlby1mb3ItcnUtb25seVwvcmVsZWFzZXNcL2Rvd25sb2FkXC9sYXRlc3RcL2dlb3NpdGUuZGF0IiwiRGlyZWN0SXAiOlsiMTAuMC4wLjBcLzgiLCIxMDAuNjQuMC4wXC8xMCIsIjE3Mi4xNi4wLjBcLzEyIiwiMTkyLjE2OC4wLjBcLzE2IiwiMTY5LjI1NC4wLjBcLzE2IiwiMjI0LjAuMC4wXC80IiwiMjU1LjI1NS4yNTUuMjU1IiwiZ2VvaXA6Z2VvaXAtcnUtZG9tZXN0aWMiLCJnZW9pcDpwcml2YXRlIl0sIkRvbWVzdGljRE5TSXAiOiIxLjAuMC4xIiwiRmFrZURucyI6dHJ1ZSwiUm91dGVPcmRlciI6ImJsb2NrLWRpcmVjdC1wcm94eSIsIkRvbWFpblN0cmF0ZWd5IjoiSVBJZk5vbk1hdGNoIiwiTGFzdFVwZGF0ZWQiOjE3NzUyMTYzMzIsIkJsb2NrU2l0ZXMiOltdLCJVc2VDaHVua0ZpbGVzIjp0cnVlLCJQcm94eUlwIjpbXSwiR2VvaXBVcmwiOiJodHRwczpcL1wvZ2l0aHViLmNvbVwva2VwbGVyMTAzYlwvZ2VvLWZvci1ydS1vbmx5XC9yZWxlYXNlc1wvZG93bmxvYWRcL2xhdGVzdFwvZ2VvaXAuZGF0IiwiUmVtb3RlRE5TSXAiOiIxLjEuMS4xIiwiR2xvYmFsUHJveHkiOnRydWUsIkJsb2NrSXAiOltdLCJOYW1lIjoiU3BsaXRTdHJlYW0gVHVyYm8gUlUiLCJSZW1vdGVETlNUeXBlIjoiRG9VIiwiUmVtb3RlRE5TRG9tYWluIjoiaHR0cHM6XC9cL2Nsb3VkZmxhcmUtZG5zLmNvbVwvZG5zLXF1ZXJ5IiwiUHJveHlTaXRlcyI6W10sIkRuc0hvc3RzIjp7ImNsb3VkZmxhcmUtZG5zLmNvbSI6IjEuMS4xLjEiLCJkbnMuZ29vZ2xlIjoiOC44LjguOCJ9LCJEb21lc3RpY0ROU1R5cGUiOiJEb1UiLCJEaXJlY3RTaXRlcyI6WyJnZW9zaXRlOnZrIiwiZ2Vvc2l0ZTpraW5vcG9pc2siLCJnZW9zaXRlOmF2aWFzYWxlcyIsImdlb3NpdGU6ZHJ3ZWIiLCJnZW9zaXRlOndpbGRiZXJyaWVzIiwiZ2Vvc2l0ZTpydXR1YmUiLCJnZW9zaXRlOm96b24iLCJnZW9zaXRlOndpbmsiLCJnZW9zaXRlOjJnaXMiLCJnZW9zaXRlOmthc3BlcnNreSIsImdlb3NpdGU6b2siLCJnZW9zaXRlOnlhbmRleCIsImdlb3NpdGU6b2trbyIsImdlb3NpdGU6YXZpdG8iLCJnZW9zaXRlOm1vc21ldHJvIiwiZ2Vvc2l0ZTpkemVuIiwiZ2Vvc2l0ZTptYWlscnUiLCJnZW9zaXRlOm1haWxydS1ncm91cCIsImdlb3NpdGU6Y2F0ZWdvcnktdHJhdmVsLXJ1IiwiZ2Vvc2l0ZTp4NSIsImdlb3NpdGU6Y2F0ZWdvcnktZ292LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1lbnRlcnRhaW5tZW50LXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1yZXRhaWwtcnUiLCJnZW9zaXRlOmNhdGVnb3J5LW1lZGljaW5lLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1tZWRpYS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktZWNvbW1lcmNlLXJ1IiwiZ2Vvc2l0ZTpjYXRlZ29yeS1ydSIsImdlb3NpdGU6Y2F0ZWdvcnktYmFuay1ydSJdLCJEb21lc3RpY0ROU0RvbWFpbiI6Imh0dHBzOlwvXC9kbnMuZ29vZ2xlXC9kbnMtcXVlcnkifQ==
+happ://routing/add/eyJOYW1lIjoiUlUgRGlyZWN0IChSZWFsaXR5IEZvcmdlKSIsIkRpcmVjdElwIjpbIjEwLjAuMC4wLzgiLCIxMDAuNjQuMC4wLzEwIiwiMTI3LjAuMC4wLzgiLCIxNjkuMjU0LjAuMC8xNiIsIjE3Mi4xNi4wLjAvMTIiLCIxOTIuMTY4LjAuMC8xNiIsIjIyNC4wLjAuMC80IiwiMjU1LjI1NS4yNTUuMjU1IiwiZ2VvaXA6cHJpdmF0ZSIsImdlb2lwOnJ1Il0sIkRpcmVjdFNpdGVzIjpbImRvbWFpbjpydSIsImRvbWFpbjpzdSIsImRvbWFpbjp4bi0tcDFhaSIsImRvbWFpbjp2ay5jb20iLCJkb21haW46eWFuZGV4LmNvbSJdLCJQcm94eVNpdGVzIjpbXSwiUHJveHlJcCI6W10sIkJsb2NrU2l0ZXMiOltdLCJCbG9ja0lwIjpbXSwiR2xvYmFsUHJveHkiOnRydWUsIlJvdXRlT3JkZXIiOiJibG9jay1kaXJlY3QtcHJveHkiLCJEb21haW5TdHJhdGVneSI6IklQSWZOb25NYXRjaCIsIkZha2VEbnMiOmZhbHNlLCJEb21lc3RpY0ROU0lwIjoiNzcuODguOC44IiwiRG9tZXN0aWNETlNUeXBlIjoiRG9VIiwiUmVtb3RlRE5TSXAiOiIxLjEuMS4xIiwiUmVtb3RlRE5TVHlwZSI6IkRvVSJ9
 ```
 
 ---
