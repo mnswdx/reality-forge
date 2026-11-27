@@ -1,6 +1,6 @@
 # ⚡ Reality Forge
 
-> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.3.1).**  
+> **Автоматический One-Click инсталлятор эталонного узла VLESS-REALITY + 3x-ui для Linux VPS (v1.3.2).**  
 > Развернул, отсканировал QR-код и пользуешься. С живой проверкой SNI-доноров (TLS 1.3 + `h2` + `X25519`), выбором политики доступа к Рунету (`block russia`), кастомизацией имён, Swap + TCP BBR и изоляцией админки за SSH-туннелем.
 
 [![License: Unlicense](https://img.shields.io/badge/License-Unlicense-blue.svg)](LICENSE)

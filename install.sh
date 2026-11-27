@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Reality Forge (v1.3.1) — Автоматический установщик VLESS-REALITY + 3x-ui
+# Reality Forge (v1.3.2) — Автоматический установщик VLESS-REALITY + 3x-ui
 # Создан для безопасного, быстрого и эталонного развертывания VPN-узлов.
 # Лицензия: The Unlicense (Общественное достояние / Public Domain)
 # ==============================================================================
@@ -185,7 +185,7 @@ cat << "EOF"
                           |___/                  |___/
 EOF
 echo -e "${C_RESET}"
-echo -e "${C_BOLD}Reality Forge v1.3.1 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
+echo -e "${C_BOLD}Reality Forge v1.3.2 — Zero-Touch VLESS-REALITY & 3x-ui Deployer${C_RESET}"
 echo -e "${C_DIM}TLS 1.3 + X25519 + h2 | Защита от ТСПУ/DPI | Админка строго на 127.0.0.1 через SSH-туннель${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}\n"
 
@@ -553,6 +553,7 @@ import http.cookiejar
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -580,7 +581,7 @@ inbound_settings = {
             "expiryTime": 0,
             "enable": True,
             "tgId": "",
-            "subId": "",
+            "subId": secrets.token_hex(8),
             "reset": 0,
         }
     ],
@@ -807,17 +808,16 @@ def apply_via_opener(opener, extra_headers=None):
     list_res = call_api(opener, "GET", "/panel/api/inbounds/list", headers=extra_headers)
     if not list_res.get("success"):
         return False, False, list_res.get("msg") or "inbounds/list failed"
-    existing_id = None
+    # Удаляем существующий inbound на 443 порту перед add: в 3x-ui метод update/{id}
+    # включает keepStoredClients и при повторной установке оставляет старых клиентов/UUID.
     for item in list_res.get("obj") or []:
-        if item.get("port") == 443:
-            existing_id = item.get("id")
-            break
-    if existing_id is not None:
-        res = call_api(opener, "POST", f"/panel/api/inbounds/update/{existing_id}", payload, headers=extra_headers)
-    else:
-        res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
+        if item.get("port") == 443 and item.get("id") is not None:
+            del_res = call_api(opener, "POST", f"/panel/api/inbounds/del/{item.get('id')}", {}, headers=extra_headers)
+            if not del_res.get("success"):
+                return False, False, del_res.get("msg") or f"inbounds/del/{item.get('id')} failed"
+    res = call_api(opener, "POST", "/panel/api/inbounds/add", payload, headers=extra_headers)
     if not res.get("success"):
-        return False, False, res.get("msg") or "inbounds add/update failed"
+        return False, False, res.get("msg") or "inbounds add failed"
     try:
         r_ok, r_err = apply_routing_via_opener(opener, extra_headers)
         return True, r_ok, r_err
@@ -1148,6 +1148,7 @@ echo -e "  » Пароль:          ${C_GREEN}${PANEL_PASSWORD}${C_RESET}"
 echo ""
 echo -e "${C_WHITE}Для входа в панель выполните на своём ПК в терминале:${C_RESET}"
 echo -e "  ${C_YELLOW}ssh -N -L ${PANEL_LOCAL_PORT}:127.0.0.1:${PANEL_LOCAL_PORT} -p ${SSH_PORT} root@${SERVER_IP}${C_RESET}"
+echo -e "  ${C_DIM}(после ввода пароля терминал будет молчать — туннель работает, не закрывайте окно!)${C_RESET}"
 echo -e "Затем откройте в браузере: ${C_CYAN}http://127.0.0.1:${PANEL_LOCAL_PORT}${PANEL_SECRET_PATH}${C_RESET}"
 echo -e "${C_CYAN}--------------------------------------------------------------------------------${C_RESET}"
 
